@@ -59,6 +59,43 @@ CREATE TABLE IF NOT EXISTS elliott_counts (
     result TEXT NOT NULL,          -- 규칙 검증 결과 JSON
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS trades (
+    id INTEGER PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,            -- long, short
+    qty REAL NOT NULL,
+    point_value REAL NOT NULL,     -- 1포인트당 금액 (MES 5, 미니코스피 50000 등)
+    entry_time INTEGER NOT NULL,
+    entry_price REAL NOT NULL,
+    stop_at_entry REAL,            -- 진입 때 손절가 (R 계산 기준)
+    stop REAL,                     -- 현재 손절가
+    target REAL,
+    exit_time INTEGER,
+    exit_price REAL,
+    plan_id INTEGER REFERENCES plans(id),
+    reason TEXT,
+    emotion TEXT,
+    snapshot_url TEXT,
+    review TEXT,
+    impulsive INTEGER NOT NULL,
+    violations TEXT NOT NULL,      -- 위반 항목 JSON
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS trades_entry ON trades (entry_time);
+CREATE TABLE IF NOT EXISTS trade_stop_changes (
+    id INTEGER PRIMARY KEY,
+    trade_id INTEGER NOT NULL REFERENCES trades(id) ON DELETE CASCADE,
+    old_stop REAL,
+    new_stop REAL,
+    changed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    type TEXT NOT NULL,            -- upload, plan
+    data TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 """
 
 
@@ -193,3 +230,85 @@ def latest_elliott(con, upload_id):
     ).fetchall()
     return [{"timeframe": r["timeframe"], "prices": json.loads(r["prices"]), "result": json.loads(r["result"])}
             for r in rows]
+
+
+def plan_before(con, symbol, t):
+    """t 이전에 작성이 끝난 그 종목의 가장 최근 계획서."""
+    return con.execute(
+        "SELECT * FROM plans WHERE symbol = ? AND status = 'done' AND created_at <= ? ORDER BY created_at DESC LIMIT 1",
+        (symbol, t),
+    ).fetchone()
+
+
+def latest_ready_uploads(con):
+    """종목마다 계산이 끝난 가장 최근 업로드."""
+    return con.execute(
+        "SELECT * FROM uploads WHERE id IN (SELECT MAX(id) FROM uploads WHERE status = 'ready' GROUP BY symbol)"
+        " ORDER BY symbol"
+    ).fetchall()
+
+
+def latest_plan(con, symbol):
+    return con.execute("SELECT * FROM plans WHERE symbol = ? ORDER BY id DESC LIMIT 1", (symbol,)).fetchone()
+
+
+TRADE_COLUMNS = ("symbol", "side", "qty", "point_value", "entry_time", "entry_price", "stop_at_entry", "stop",
+                 "target", "exit_time", "exit_price", "plan_id", "reason", "emotion", "snapshot_url", "review",
+                 "impulsive", "violations")
+
+
+def add_trade(con, values, now):
+    cols = ", ".join(TRADE_COLUMNS)
+    marks = ", ".join("?" * len(TRADE_COLUMNS))
+    cur = con.execute(
+        f"INSERT INTO trades ({cols}, created_at, updated_at) VALUES ({marks}, ?, ?)",
+        [values.get(c) for c in TRADE_COLUMNS] + [now, now],
+    )
+    return cur.lastrowid
+
+
+def update_trade(con, trade_id, values, now):
+    """values의 키는 TRADE_COLUMNS 안에서만."""
+    keys = [k for k in values if k in TRADE_COLUMNS]
+    sets = ", ".join(f"{k} = ?" for k in keys)
+    con.execute(f"UPDATE trades SET {sets}, updated_at = ? WHERE id = ?",
+                [values[k] for k in keys] + [now, trade_id])
+
+
+def get_trade(con, trade_id):
+    return con.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+
+
+def list_trades(con, start=None, end=None, symbol=None):
+    sql, args = "SELECT * FROM trades WHERE 1 = 1", []
+    if start is not None:
+        sql, args = sql + " AND entry_time >= ?", args + [start]
+    if end is not None:
+        sql, args = sql + " AND entry_time < ?", args + [end]
+    if symbol:
+        sql, args = sql + " AND symbol = ?", args + [symbol]
+    return con.execute(sql + " ORDER BY entry_time DESC, id DESC", args).fetchall()
+
+
+def add_stop_change(con, trade_id, old, new, now):
+    con.execute("INSERT INTO trade_stop_changes (trade_id, old_stop, new_stop, changed_at) VALUES (?, ?, ?, ?)",
+                (trade_id, old, new, now))
+
+
+def stop_changes(con, trade_id):
+    return con.execute(
+        "SELECT old_stop, new_stop, changed_at FROM trade_stop_changes WHERE trade_id = ? ORDER BY id", (trade_id,)
+    ).fetchall()
+
+
+def add_event(con, type_, data, now):
+    con.execute("INSERT INTO events (type, data, created_at) VALUES (?, ?, ?)",
+                (type_, json.dumps(data, ensure_ascii=False), now))
+
+
+def list_events(con, since, limit=200):
+    return con.execute("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?", (since, limit)).fetchall()
+
+
+def last_event_id(con):
+    return con.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]

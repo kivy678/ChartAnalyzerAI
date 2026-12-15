@@ -9,11 +9,11 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, UploadFile  # noqa: E402
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Query, UploadFile  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
-from pydantic import BaseModel, Field  # noqa: E402
+from pydantic import BaseModel, Field, field_validator  # noqa: E402
 
-from . import ai, analyze, db, upload  # noqa: E402
+from . import ai, analyze, db, journal, upload  # noqa: E402
 
 API_TOKEN = os.environ.get("API_TOKEN", "")
 if len(API_TOKEN) < 32:
@@ -107,9 +107,15 @@ def _write_plan(plan_id):
         row = db.get_plan(con, plan_id)
         up = db.get_upload(con, row["upload_id"])
         elliott = db.latest_elliott(con, row["upload_id"])
-    plan, error = ai.make_plan(up["symbol"], json.loads(up["analysis"]), elliott, row["note"])
+    try:
+        plan, error = ai.make_plan(up["symbol"], json.loads(up["analysis"]), elliott, row["note"])
+    except Exception as e:  # 작성 중 예외가 나도 running으로 남지 않게
+        plan, error = None, f"내부 오류: {e}"
+    now = int(time.time())
     with db.connect() as con:
-        db.finish_plan(con, plan_id, plan, error, int(time.time()))
+        db.finish_plan(con, plan_id, plan, error, now)
+        db.add_event(con, "plan", {"plan_id": plan_id, "symbol": row["symbol"],
+                                   "status": "done" if plan else "failed"}, now)
 
 
 @app.post("/api/analyze", dependencies=[Depends(auth)])
@@ -122,8 +128,10 @@ def post_analyze(body: AnalyzeIn, tasks: BackgroundTasks):
             raise HTTPException(status_code=400, detail="5개 주기 CSV가 모두 올라와야 분석할 수 있습니다")
         if db.running_plan(con, up["id"]):
             raise HTTPException(status_code=409, detail="이미 작성 중인 계획서가 있습니다")
+        now = int(time.time())
         today = dt.datetime.now(KST).date().isoformat()
-        plan_id = db.create_plan(con, up["id"], up["symbol"], today, body.note, int(time.time()))
+        plan_id = db.create_plan(con, up["id"], up["symbol"], today, body.note, now)
+        db.add_event(con, "plan", {"plan_id": plan_id, "symbol": up["symbol"], "status": "running"}, now)
     tasks.add_task(_write_plan, plan_id)
     return {"plan_id": plan_id, "status": "running"}
 
@@ -156,3 +164,170 @@ def post_elliott(body: ElliottIn):
             raise HTTPException(status_code=404, detail="업로드가 없습니다")
         db.add_elliott(con, body.upload_id, body.timeframe, body.prices, result, int(time.time()))
     return result
+
+
+class TradeIn(BaseModel):
+    symbol: str = Field(min_length=1, max_length=100)
+    side: str
+    qty: float = Field(gt=0)
+    point_value: float = Field(default=1, gt=0)
+    entry_time: int = Field(gt=0)
+    entry_price: float = Field(gt=0)
+    stop: float | None = Field(default=None, gt=0)
+    target: float | None = Field(default=None, gt=0)
+    reason: str | None = Field(default=None, max_length=2000)
+    emotion: str | None = Field(default=None, max_length=2000)
+    snapshot_url: str | None = Field(default=None, max_length=500)
+
+    @field_validator("side")
+    @classmethod
+    def _side(cls, v):
+        if v not in ("long", "short"):
+            raise ValueError("side는 long 또는 short")
+        return v
+
+    @field_validator("snapshot_url")
+    @classmethod
+    def _url(cls, v):
+        if v and not v.startswith("https://"):
+            raise ValueError("스냅샷 링크는 https://로 시작해야 합니다")
+        return v or None
+
+
+class TradePatch(BaseModel):
+    exit_time: int | None = Field(default=None, gt=0)
+    exit_price: float | None = Field(default=None, gt=0)
+    stop: float | None = Field(default=None, gt=0)
+    review: str | None = Field(default=None, max_length=2000)
+
+
+def _check_prices(side, entry, stop, target):
+    sign = 1 if side == "long" else -1
+    if stop is not None and sign * (entry - stop) <= 0:
+        raise HTTPException(status_code=400, detail="손절가가 진입가의 반대쪽에 있어야 합니다")
+    if target is not None and sign * (target - entry) <= 0:
+        raise HTTPException(status_code=400, detail="익절가가 진입가보다 유리한 쪽에 있어야 합니다")
+
+
+def _judge_new(con, body):
+    plan_row = journal.link_plan(con, db, body.symbol, body.entry_time)
+    violations, sc = journal.judge(plan_row, body.side, body.entry_price, body.stop)
+    return plan_row, violations, sc
+
+
+def _trade_out(con, row):
+    out = dict(row)
+    out["impulsive"] = bool(row["impulsive"])
+    out["violations"] = json.loads(row["violations"])
+    out["pnl"], out["r_multiple"] = journal.pnl_r(row)
+    out["stop_changes"] = [dict(c) for c in db.stop_changes(con, row["id"])]
+    return out
+
+
+@app.post("/api/trades/check", dependencies=[Depends(auth)])
+def post_trade_check(body: TradeIn):
+    """저장하지 않고 계획 대비 확인만."""
+    _check_prices(body.side, body.entry_price, body.stop, body.target)
+    with db.connect() as con:
+        plan_row, violations, sc = _judge_new(con, body)
+    plan = None
+    if plan_row:
+        p = json.loads(plan_row["plan"])
+        plan = {"plan_id": plan_row["id"], "created_at": plan_row["created_at"], "trade": p["trade"],
+                "direction": p["direction"]}
+    return {"plan": plan, "scenario": sc, "impulsive": bool(violations), "violations": violations}
+
+
+@app.post("/api/trades", dependencies=[Depends(auth)])
+def post_trade(body: TradeIn):
+    _check_prices(body.side, body.entry_price, body.stop, body.target)
+    now = int(time.time())
+    with db.connect() as con:
+        plan_row, violations, _ = _judge_new(con, body)
+        values = body.model_dump()
+        values.update(stop_at_entry=body.stop, plan_id=plan_row["id"] if plan_row else None,
+                      impulsive=int(bool(violations)), violations=json.dumps(violations, ensure_ascii=False))
+        trade_id = db.add_trade(con, values, now)
+        return _trade_out(con, db.get_trade(con, trade_id))
+
+
+@app.patch("/api/trades/{trade_id}", dependencies=[Depends(auth)])
+def patch_trade(trade_id: int, body: TradePatch):
+    sent = body.model_fields_set
+    now = int(time.time())
+    with db.connect() as con:
+        row = db.get_trade(con, trade_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="매매 기록이 없습니다")
+        values = {}
+        if "exit_time" in sent or "exit_price" in sent:
+            if (body.exit_time is None) != (body.exit_price is None):
+                raise HTTPException(status_code=400, detail="청산 시각과 청산가를 같이 넣어 주세요")
+            if body.exit_time is not None and body.exit_time < row["entry_time"]:
+                raise HTTPException(status_code=400, detail="청산 시각이 진입 시각보다 앞입니다")
+            values.update(exit_time=body.exit_time, exit_price=body.exit_price)
+        if "stop" in sent and body.stop != row["stop"]:
+            if row["exit_price"] is not None:
+                raise HTTPException(status_code=400, detail="청산한 매매는 손절가를 바꿀 수 없습니다")
+            _check_prices(row["side"], row["entry_price"], body.stop, None)
+            db.add_stop_change(con, trade_id, row["stop"], body.stop, now)
+            values["stop"] = body.stop
+            changes = [(c["old_stop"], c["new_stop"]) for c in db.stop_changes(con, trade_id)]
+            plan_row = db.get_plan(con, row["plan_id"]) if row["plan_id"] else None
+            violations, _ = journal.judge(plan_row, row["side"], row["entry_price"], row["stop_at_entry"], changes)
+            values.update(impulsive=int(bool(violations)), violations=json.dumps(violations, ensure_ascii=False))
+        if "review" in sent:
+            values["review"] = body.review
+        if values:
+            db.update_trade(con, trade_id, values, now)
+        return _trade_out(con, db.get_trade(con, trade_id))
+
+
+def _kst_day_start(day):
+    try:
+        d = dt.date.fromisoformat(day)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="날짜는 YYYY-MM-DD") from None
+    return int(dt.datetime.combine(d, dt.time(), KST).timestamp())
+
+
+@app.get("/api/trades", dependencies=[Depends(auth)])
+def get_trades(symbol: str | None = None, impulsive: bool | None = None,
+               date_from: str | None = Query(default=None, alias="from"),
+               date_to: str | None = Query(default=None, alias="to")):
+    start = _kst_day_start(date_from) if date_from else None
+    end = _kst_day_start(date_to) + 86400 if date_to else None
+    with db.connect() as con:
+        items = [_trade_out(con, r) for r in db.list_trades(con, start, end, symbol)]
+    shown = items if impulsive is None else [t for t in items if t["impulsive"] == impulsive]
+    return {"trades": shown, "stats": journal.stats(items)}
+
+
+@app.get("/api/instruments", dependencies=[Depends(auth)])
+def get_instruments():
+    out = []
+    with db.connect() as con:
+        for up in db.latest_ready_uploads(con):
+            last = json.loads(up["analysis"])["timeframes"]["60"]
+            plan = db.latest_plan(con, up["symbol"])
+            p = json.loads(plan["plan"]) if plan and plan["plan"] else {}
+            out.append({
+                "symbol": up["symbol"],
+                "last_close": last["close"],
+                "last_time": last["last_time"],
+                "upload_id": up["id"],
+                "plan": {"plan_id": plan["id"], "date": plan["date"], "status": plan["status"],
+                         "trade": p.get("trade"), "direction": p.get("direction")} if plan else None,
+            })
+    return out
+
+
+@app.get("/api/updates", dependencies=[Depends(auth)])
+def get_updates(since: int | None = None):
+    with db.connect() as con:
+        if since is None:
+            return {"cursor": db.last_event_id(con), "events": []}
+        rows = db.list_events(con, since)
+    events = [{"id": r["id"], "type": r["type"], "data": json.loads(r["data"]), "created_at": r["created_at"]}
+              for r in rows]
+    return {"cursor": events[-1]["id"] if events else since, "events": events}

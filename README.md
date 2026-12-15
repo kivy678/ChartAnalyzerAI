@@ -1,7 +1,7 @@
 # ChartAnalyzerAI
 Chart Analysis for Stocks &amp; Crypto
 
-트레이딩뷰에서 내보낸 CSV로 기술분석을 계산하고, Claude가 다음날 대응 계획서를 만드는 백엔드입니다. 웹페이지는 별도로 개발하고 이 저장소의 API를 호출합니다. API는 [docs/api.md](docs/api.md)에 있습니다.
+트레이딩뷰에서 내보낸 CSV로 기술분석을 계산하고, Claude가 다음날 대응 계획서를 만들고, 매매일지에서 계획 대비 뇌동매매를 판정하는 백엔드입니다. 웹페이지는 별도로 개발하고 이 저장소의 API를 호출합니다. API는 [docs/api.md](docs/api.md)에 있습니다.
 
 ## 실행
 

@@ -1,6 +1,6 @@
 # 웹페이지용 API 명세
 
-웹페이지 개발을 백엔드와 같이 진행할 수 있도록 전체 API를 먼저 정합니다. "단계"는 설계 문서의 개발 단계이고, 1·2단계 API가 지금 동작합니다.
+웹페이지 개발을 백엔드와 같이 진행할 수 있도록 전체 API를 먼저 정합니다. "단계"는 설계 문서의 개발 단계이고, 1~3단계 API가 지금 동작합니다.
 
 ## 공통
 
@@ -20,8 +20,10 @@
 | 2 | GET | `/api/plans/{id}` | 계획서 하나 (작성 중 상태 확인) |
 | 2 | POST | `/api/elliott` | 엘리엇 카운트 등록·검증 |
 | 3 | GET | `/api/updates?since=` | 2초 폴링 |
-| 3 | GET | `/api/instruments` | 종목 목록과 오늘 계획 요약 |
-| 3 | GET, POST, PATCH | `/api/trades` | 매매일지 |
+| 3 | GET | `/api/instruments` | 종목 목록과 최근 계획 요약 |
+| 3 | GET, POST | `/api/trades` | 매매일지 목록·통계, 매매 기록 |
+| 3 | POST | `/api/trades/check` | 저장 전 계획 대비 확인 |
+| 3 | PATCH | `/api/trades/{id}` | 청산, 손절가 변경, 복기 메모 |
 | 5 | POST | `/api/webhook/tradingview` | 트레이딩뷰 알림 수신 (웹페이지용 아님) |
 | 6 | GET, POST | `/api/chats` | 분석 대화 목록, 새 대화 |
 | 6 | GET, POST | `/api/chats/{id}/messages?since=` | 메시지 보내기, 답 조각 조회 |
@@ -134,7 +136,7 @@
 요청 `{"upload_id": 12, "note": "본인 메모(선택, 2000자까지)"}` → 응답 `{"plan_id": 7, "status": "running"}`.
 
 - 5개 주기가 모두 올라온(`ready`) 업로드만 받습니다. 아니면 `400`, 같은 업로드로 작성 중인 계획서가 있으면 `409`.
-- 백그라운드에서 `claude -p`로 작성합니다. 보통 수십 초에서 몇 분 걸리고, 3단계 전까지는 `GET /api/plans/{id}`로 `status`를 확인합니다.
+- 백그라운드에서 `claude -p`로 작성합니다. 보통 수십 초에서 몇 분 걸리고, 끝나면 `/api/updates`에 `plan` 이벤트가 옵니다.
 - 그 업로드에 등록한 엘리엇 카운트(주기마다 가장 최근 것)와 메모를 같이 넘깁니다.
 
 ### GET /api/plans?date=2026-12-15&symbol=CME_MINI_DL_MES1, GET /api/plans/{id}
@@ -175,33 +177,109 @@
 
 규칙 위반이 있으면 `valid`가 `false`이고 `violations`에 이유가 들어갑니다. 등록한 카운트는 다음 계획서 작성 때 Claude에 같이 넘기고, `next.targets` 가격도 계획서에 쓸 수 있는 레벨로 인정합니다.
 
-## 3단계 (예정)
+## 3단계 (동작함)
 
-### GET /api/updates?since=0
+### GET /api/updates?since=105
 
 ```json
-{"cursor": 105, "events": [
-  {"id": 104, "type": "plan", "data": {"plan_id": 7, "status": "running"}},
-  {"id": 105, "type": "plan", "data": {"plan_id": 7, "status": "done"}}
+{"cursor": 107, "events": [
+  {"id": 106, "type": "plan", "data": {"plan_id": 7, "symbol": "CME_MINI_DL_MES1", "status": "running"}, "created_at": 1797294000},
+  {"id": 107, "type": "plan", "data": {"plan_id": 7, "symbol": "CME_MINI_DL_MES1", "status": "done"}, "created_at": 1797294090}
 ]}
 ```
 
-다음 호출에 `since=cursor`를 넣습니다. `type`: `upload`, `plan`, `alert`, `chat_message`.
+- 페이지를 처음 열 때 `since` 없이 부르면 이벤트 없이 현재 `cursor`만 줍니다. 그다음부터 2초마다 `since=cursor`로 부릅니다.
+- 한 번에 200개까지 주고, 더 있으면 다음 호출에 이어서 나옵니다.
+- `type`: `upload`(`{"upload_id", "symbol", "status"}`, CSV를 올릴 때마다), `plan`(`{"plan_id", "symbol", "status"}`, 작성 시작·완료·실패). 5·6단계에서 `alert`, `chat_message`가 더해집니다.
 
 ### GET /api/instruments
 
 ```json
-[{"symbol": "CME_MINI_DL_MES1", "last_close": 7226.25, "last_time": 1796799600,
-  "upload_id": 12, "plan": {"plan_id": 7, "trade": "wait", "direction": "down"}}]
+[{"symbol": "CME_MINI_DL_MES1", "last_close": 7226.25, "last_time": 1796799600, "upload_id": 12,
+  "plan": {"plan_id": 7, "date": "2026-12-15", "status": "done", "trade": "wait", "direction": "down"}}]
 ```
 
-### /api/trades
+- 종목마다 계산이 끝난 가장 최근 업로드 기준입니다. `last_close`·`last_time`은 1시간봉 마지막 완성 봉입니다.
+- `plan`은 그 종목의 가장 최근 계획서이고, 없으면 `null`입니다. `trade`·`direction`은 `done`일 때만 값이 있습니다.
 
-- `GET /api/trades?from=2026-12-01&to=2026-12-31&symbol=`
-- `POST /api/trades` 요청 `{"symbol", "side": "long|short", "qty", "entry_time", "entry_price", "stop", "target", "reason", "emotion", "snapshot_url"}`
-- `PATCH /api/trades/{id}` 청산(`exit_time`, `exit_price`), 손절가 변경, 복기 메모. 손절가 변경은 이력으로 남습니다.
+### POST /api/trades
 
-응답 항목에 `plan_id`, `pnl`, `r_multiple`, `impulsive`(뇌동 여부), `violations`(위반 항목)가 붙습니다.
+요청
+
+```json
+{"symbol": "CME_MINI_DL_MES1", "side": "long", "qty": 2, "point_value": 5,
+ "entry_time": 1797346800, "entry_price": 7270.5, "stop": 7250, "target": 7310,
+ "reason": "…", "emotion": "…", "snapshot_url": "https://www.tradingview.com/x/…"}
+```
+
+- `symbol`은 업로드한 CSV 파일 이름의 종목(계획서의 `symbol`)과 같아야 계획서가 연결됩니다.
+- `point_value`: 1포인트당 금액(MES 5, NQ 20, 미니코스피 50000 등). 생략하면 1이고 손익 계산에만 씁니다.
+- `stop`·`target`·`reason`·`emotion`·`snapshot_url`은 생략할 수 있습니다. 손절가는 진입가 반대쪽, 익절가는 유리한 쪽이어야 하고(아니면 `400`), 스냅샷 링크는 `https://`만 받습니다.
+
+응답(목록·수정 응답의 항목도 같은 모양)
+
+```json
+{"id": 31, "symbol": "CME_MINI_DL_MES1", "side": "long", "qty": 2, "point_value": 5,
+ "entry_time": 1797346800, "entry_price": 7270.5, "stop_at_entry": 7250, "stop": 7250, "target": 7310,
+ "exit_time": null, "exit_price": null, "plan_id": 7, "reason": "…", "emotion": "…", "snapshot_url": "…",
+ "review": null, "impulsive": true,
+ "violations": [{"code": "outside_zone", "message": "진입가 7,270.5이 진입 구간 7,240–7,260 밖 (+10.5)"}],
+ "pnl": null, "r_multiple": null, "stop_changes": [], "created_at": 1797346900, "updated_at": 1797346900}
+```
+
+- 계획서 연결: 진입 시각 전에 작성이 끝난 그 종목의 가장 최근 계획서를, 작성 후 24시간 안(토·일은 빼고 셈)의 진입에만 붙입니다. 공휴일은 따로 빼지 않습니다.
+- `violations`의 `code`(설계 문서의 뇌동 판정 규칙):
+
+| code | 뜻 |
+|---|---|
+| `no_plan` | 연결된 계획서 없음 |
+| `plan_wait` | 계획서가 관망(`wait`)인데 진입 |
+| `opposite` | 계획서에 같은 방향 시나리오가 없음 |
+| `outside_zone` | 진입가가 같은 방향 시나리오(주 시나리오 우선)의 진입 구간 밖 |
+| `stop_missing` | 진입 때 손절가 없음 |
+| `stop_wider` | 진입 때 손절가가 계획 손절가보다 멂 |
+| `stop_moved_away` | 보유 중 손절가를 불리한 쪽으로 옮기거나 지움 |
+
+- `impulsive`는 위반이 하나라도 있으면 `true`입니다.
+- `pnl` = 방향 × (청산가 − 진입가) × `qty` × `point_value`, `r_multiple` = 방향 × (청산가 − 진입가) ÷ |진입가 − `stop_at_entry`|. 청산 전에는 `null`입니다.
+
+### POST /api/trades/check
+
+`POST /api/trades`와 같은 요청으로, 저장하지 않고 판정만 합니다. 매매 기록 화면의 "계획 대비 확인"용입니다.
+
+```json
+{"plan": {"plan_id": 7, "created_at": 1797294090, "trade": "go", "direction": "up"},
+ "scenario": {"side": "long", "role": "primary", "entry_low": 7240, "entry_high": 7260, "stop": 7230, "…": "…"},
+ "impulsive": true,
+ "violations": [{"code": "outside_zone", "message": "…"}]}
+```
+
+`plan`·`scenario`는 없으면 `null`입니다.
+
+### PATCH /api/trades/{id}
+
+보낸 필드만 바뀝니다.
+
+- 청산: `{"exit_time": 1797357600, "exit_price": 7305}` (둘 다 같이). 다시 보내면 고칩니다.
+- 손절가 변경: `{"stop": 7262}`. `null`이면 손절가를 지운 것으로 봅니다. 바뀔 때마다 `stop_changes`에 `{"old_stop", "new_stop", "changed_at"}`가 쌓이고, 불리한 쪽이면 `stop_moved_away`가 붙습니다. 청산한 매매는 바꿀 수 없습니다(`400`).
+- 복기 메모: `{"review": "…"}`
+
+### GET /api/trades?from=2026-12-01&to=2026-12-31&symbol=&impulsive=true
+
+`from`·`to`는 진입일(한국시간) 범위이고 모두 생략할 수 있습니다. 최신순입니다.
+
+```json
+{"trades": [ … ],
+ "stats": {
+   "planned":   {"count": 14, "closed": 14, "win_rate": 0.571, "avg_r": 0.6, "total_r": 8.4},
+   "impulsive": {"count": 9, "closed": 9, "win_rate": 0.222, "avg_r": -0.8, "total_r": -7.2},
+   "violations": {"no_plan": 4, "plan_wait": 0, "opposite": 1, "outside_zone": 3, "stop_missing": 1, "stop_wider": 1, "stop_moved_away": 2}
+ }}
+```
+
+- `stats`는 기간·종목 조건의 전체 매매로 계산하고, `impulsive=true|false`는 `trades` 목록만 거릅니다("뇌동만 보기").
+- `win_rate`는 청산한 매매 중 손익이 0보다 큰 비율, `avg_r`·`total_r`은 R배수가 있는 청산 매매 기준입니다. 종목마다 통화가 달라서 손익 합계는 주지 않습니다.
+- `violations`는 항목별 해당 매매 수입니다.
 
 ## 5단계 (예정)
 

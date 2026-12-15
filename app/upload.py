@@ -136,7 +136,9 @@ def save(files, now=None):
             for tf, filename, df, warnings in items:
                 db.replace_file(con, upload_id, tf, filename, df, warnings, now)
             _analyze_if_complete(con, upload_id, symbol, now)
-            results.append(upload_summary(con, upload_id))
+            summary = upload_summary(con, upload_id)
+            db.add_event(con, "upload", {"upload_id": upload_id, "symbol": symbol, "status": summary["status"]}, now)
+            results.append(summary)
     return results
 
 
