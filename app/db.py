@@ -38,6 +38,27 @@ CREATE TABLE IF NOT EXISTS bars (
     PRIMARY KEY (file_id, time)
 );
 CREATE INDEX IF NOT EXISTS uploads_symbol ON uploads (symbol, created_at);
+CREATE TABLE IF NOT EXISTS plans (
+    id INTEGER PRIMARY KEY,
+    upload_id INTEGER NOT NULL REFERENCES uploads(id),
+    symbol TEXT NOT NULL,
+    date TEXT NOT NULL,            -- 작성일 (한국시간 YYYY-MM-DD)
+    status TEXT NOT NULL,          -- running, done, failed
+    note TEXT,
+    plan TEXT,                     -- 계획서 JSON
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS plans_date ON plans (date, symbol);
+CREATE TABLE IF NOT EXISTS elliott_counts (
+    id INTEGER PRIMARY KEY,
+    upload_id INTEGER NOT NULL REFERENCES uploads(id),
+    timeframe TEXT NOT NULL,
+    prices TEXT NOT NULL,          -- 0파 시작점부터 파동 끝 가격 JSON
+    result TEXT NOT NULL,          -- 규칙 검증 결과 JSON
+    created_at INTEGER NOT NULL
+);
 """
 
 
@@ -52,6 +73,8 @@ def init():
     with connect() as con:
         con.execute("PRAGMA journal_mode = WAL")
         con.executescript(SCHEMA)
+        # 서버가 꺼지면서 끝나지 못한 계획서 작성은 실패로 돌린다
+        con.execute("UPDATE plans SET status = 'failed', error = '서버 재시작으로 중단됨' WHERE status = 'running'")
 
 
 def find_open_upload(con, symbol, since):
@@ -118,3 +141,55 @@ def set_analysis(con, upload_id, analysis, dropped, now):
 
 def get_upload(con, upload_id):
     return con.execute("SELECT * FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+
+
+def create_plan(con, upload_id, symbol, date, note, now):
+    cur = con.execute(
+        "INSERT INTO plans (upload_id, symbol, date, status, note, created_at, updated_at)"
+        " VALUES (?, ?, ?, 'running', ?, ?, ?)",
+        (upload_id, symbol, date, note, now, now),
+    )
+    return cur.lastrowid
+
+
+def finish_plan(con, plan_id, plan, error, now):
+    con.execute(
+        "UPDATE plans SET status = ?, plan = ?, error = ?, updated_at = ? WHERE id = ?",
+        ("done" if plan else "failed", json.dumps(plan, ensure_ascii=False) if plan else None, error, now, plan_id),
+    )
+
+
+def running_plan(con, upload_id):
+    row = con.execute("SELECT id FROM plans WHERE upload_id = ? AND status = 'running'", (upload_id,)).fetchone()
+    return row["id"] if row else None
+
+
+def get_plan(con, plan_id):
+    return con.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+
+
+def list_plans(con, date=None, symbol=None):
+    sql, args = "SELECT * FROM plans WHERE 1 = 1", []
+    if date:
+        sql, args = sql + " AND date = ?", args + [date]
+    if symbol:
+        sql, args = sql + " AND symbol = ?", args + [symbol]
+    return con.execute(sql + " ORDER BY id DESC", args).fetchall()
+
+
+def add_elliott(con, upload_id, timeframe, prices, result, now):
+    con.execute(
+        "INSERT INTO elliott_counts (upload_id, timeframe, prices, result, created_at) VALUES (?, ?, ?, ?, ?)",
+        (upload_id, timeframe, json.dumps(prices), json.dumps(result, ensure_ascii=False), now),
+    )
+
+
+def latest_elliott(con, upload_id):
+    """업로드에 등록된 엘리엇 카운트 중 주기마다 가장 최근 것."""
+    rows = con.execute(
+        "SELECT * FROM elliott_counts WHERE id IN"
+        " (SELECT MAX(id) FROM elliott_counts WHERE upload_id = ? GROUP BY timeframe) ORDER BY timeframe",
+        (upload_id,),
+    ).fetchall()
+    return [{"timeframe": r["timeframe"], "prices": json.loads(r["prices"]), "result": json.loads(r["result"])}
+            for r in rows]

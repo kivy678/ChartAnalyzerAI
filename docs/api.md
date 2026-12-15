@@ -1,6 +1,6 @@
 # 웹페이지용 API 명세
 
-웹페이지 개발을 백엔드와 같이 진행할 수 있도록 전체 API를 먼저 정합니다. "단계"는 설계 문서의 개발 단계이고, 1단계 API만 지금 동작합니다.
+웹페이지 개발을 백엔드와 같이 진행할 수 있도록 전체 API를 먼저 정합니다. "단계"는 설계 문서의 개발 단계이고, 1·2단계 API가 지금 동작합니다.
 
 ## 공통
 
@@ -16,7 +16,8 @@
 | 1 | GET | `/api/uploads/{id}` | 업로드 상태와 계산 결과 |
 | 1 | GET | `/api/uploads/{id}/bars?timeframe=` | 차트용 봉 데이터 |
 | 2 | POST | `/api/analyze` | AI 계획서 작성 요청 |
-| 2 | GET | `/api/plans?date=&symbol=` | 계획서 조회 |
+| 2 | GET | `/api/plans?date=&symbol=` | 계획서 목록 |
+| 2 | GET | `/api/plans/{id}` | 계획서 하나 (작성 중 상태 확인) |
 | 2 | POST | `/api/elliott` | 엘리엇 카운트 등록·검증 |
 | 3 | GET | `/api/updates?since=` | 2초 폴링 |
 | 3 | GET | `/api/instruments` | 종목 목록과 오늘 계획 요약 |
@@ -126,30 +127,43 @@
 
 올린 봉 전체를 돌려줍니다. `dropped_last`가 `true`면 마지막 봉은 분석에 쓰지 않은 진행 중 봉입니다. Volume이 없던 파일은 `volume`이 `null`입니다.
 
-## 2단계 (예정)
+## 2단계 (동작함)
 
 ### POST /api/analyze
 
-요청 `{"upload_id": 12, "note": "본인 메모(선택)"}` → 응답 `{"job_id": 31}`. 결과는 `/api/updates`의 `job`·`plan` 이벤트로 옵니다.
+요청 `{"upload_id": 12, "note": "본인 메모(선택, 2000자까지)"}` → 응답 `{"plan_id": 7, "status": "running"}`.
 
-### GET /api/plans?date=2026-12-15&symbol=CME_MINI_DL_MES1
+- 5개 주기가 모두 올라온(`ready`) 업로드만 받습니다. 아니면 `400`, 같은 업로드로 작성 중인 계획서가 있으면 `409`.
+- 백그라운드에서 `claude -p`로 작성합니다. 보통 수십 초에서 몇 분 걸리고, 3단계 전까지는 `GET /api/plans/{id}`로 `status`를 확인합니다.
+- 그 업로드에 등록한 엘리엇 카운트(주기마다 가장 최근 것)와 메모를 같이 넘깁니다.
+
+### GET /api/plans?date=2026-12-15&symbol=CME_MINI_DL_MES1, GET /api/plans/{id}
+
+목록은 최신순 배열, `{id}`는 항목 하나입니다. `date`는 작성일(한국시간)이고 둘 다 생략할 수 있습니다.
 
 ```json
-[{
+{
   "plan_id": 7, "upload_id": 12, "symbol": "CME_MINI_DL_MES1", "date": "2026-12-15", "status": "done",
-  "direction": "down", "confidence": 0.6,
+  "note": "3파 진행으로 봄", "error": null, "created_at": 1797294000,
+  "direction": "down", "confidence": "medium",
   "trade": "wait", "trade_reason": "…",
-  "scenarios": {
-    "long": {"entry": [7184.5, 7209.5], "stop": 7167.9, "targets": [7269.5, 7306.4], "rr": 2.1, "invalidation": "…"},
-    "short": {"entry": [7269.5, 7294.4], "stop": 7320.6, "targets": [7209.5, 7184.5], "rr": 1.8, "invalidation": "…"}
-  },
-  "trend_follow": {"strength": "weak", "approach": "counter_trend"},
+  "scenarios": [
+    {"side": "short", "role": "primary", "condition": "", "entry_low": 7269.53, "entry_high": 7294.4,
+     "stop": 7320.63, "target1": 7209.5, "target2": 7184.58, "invalidation": "…", "rr": 2.41},
+    {"side": "long", "role": "alternative", "condition": "7,184 지지 확인 후", "entry_low": 7184.58, "entry_high": 7209.5,
+     "stop": 7167.96, "target1": 7269.53, "target2": 7306.44, "invalidation": "…", "rr": 2.85}
+  ],
+  "trend_follow": {"strength": "weak", "approach": "counter_trend", "reason": "…"},
   "rationale": {"trend": "…", "indicators": "…", "patterns": "…", "fibonacci": "…", "harmonic": "…", "elliott": "…"},
   "conflicts": ["…"]
-}]
+}
 ```
 
-`status`: `running`, `done`, `failed`(검증 두 번 실패). `trade`: `go` 또는 `wait`.
+- `status`: `running`(작성 중), `done`, `failed`(이유는 `error`). 계획서 필드는 `done`일 때만 붙습니다.
+- `direction`: `up`·`down`·`neutral`, `confidence`: `low`·`medium`·`high`, `trade`: `go`(진행)·`wait`(관망).
+- `scenarios`: `role`이 `primary`(주 시나리오)·`alternative`(대안). `rr`은 진입 구간 가운데 기준 익절1 손익비로 백엔드가 계산합니다.
+- `trend_follow.strength`: `weak`·`moderate`·`strong`, `approach`: `trend_follow`·`counter_trend`·`none`.
+- 백엔드 검증: 롱은 손절 < 진입 < 익절1 ≤ 익절2(숏은 반대), 모든 가격이 계산한 레벨에서 1시간봉 ATR의 0.5배 안. 틀리면 문제를 알려주고 한 번 더 요청하고, 또 틀리면 `failed`.
 
 ### POST /api/elliott
 
@@ -159,7 +173,7 @@
 {"direction": "up", "valid": true, "violations": [], "next": {"wave": 3, "targets": {"w1x1.0": 7855.75, "w1x1.618": 8189.6245, "w1x2.618": 8729.8745}}}
 ```
 
-등록한 카운트는 다음 계획서 작성 때 Claude에 같이 넘깁니다.
+규칙 위반이 있으면 `valid`가 `false`이고 `violations`에 이유가 들어갑니다. 등록한 카운트는 다음 계획서 작성 때 Claude에 같이 넘기고, `next.targets` 가격도 계획서에 쓸 수 있는 레벨로 인정합니다.
 
 ## 3단계 (예정)
 
@@ -167,12 +181,12 @@
 
 ```json
 {"cursor": 105, "events": [
-  {"id": 104, "type": "job", "data": {"job_id": 31, "status": "running"}},
-  {"id": 105, "type": "plan", "data": {"plan_id": 7, "symbol": "CME_MINI_DL_MES1"}}
+  {"id": 104, "type": "plan", "data": {"plan_id": 7, "status": "running"}},
+  {"id": 105, "type": "plan", "data": {"plan_id": 7, "status": "done"}}
 ]}
 ```
 
-다음 호출에 `since=cursor`를 넣습니다. `type`: `upload`, `job`, `plan`, `alert`, `chat_message`.
+다음 호출에 `since=cursor`를 넣습니다. `type`: `upload`, `plan`, `alert`, `chat_message`.
 
 ### GET /api/instruments
 

@@ -124,3 +124,36 @@ def test_check_elliott():
     assert not bad["valid"] and len(bad["violations"]) == 3
     with pytest.raises(ValueError):
         check_elliott([100, 110, 112])
+
+
+def test_analyze_flow(client, monkeypatch):
+    from app import ai
+
+    sym = "BINANCE_BTCUSDT.P"
+    client.post("/api/upload", files=files_for(sym, ["1M", "1W", "1D"]))
+    assert client.post("/api/analyze", json={"upload_id": 1}).status_code == 400  # 주기가 덜 모임
+    client.post("/api/upload", files=files_for(sym, ["240", "60"]))
+
+    r = client.post("/api/elliott", json={"upload_id": 1, "timeframe": "60", "prices": [100, 110, 104]})
+    assert r.json()["valid"] and r.json()["next"]["wave"] == 3
+
+    analysis = client.get("/api/uploads/1").json()["analysis"]
+    p = sorted(set(ai.allowed_prices(analysis, [])))
+    stop, lo, hi, t1, t2 = p[len(p) // 2: len(p) // 2 + 5]
+    plan = {
+        "direction": "up", "confidence": "medium", "trade": "go", "trade_reason": "",
+        "scenarios": [{"side": "long", "role": "primary", "condition": "", "entry_low": lo, "entry_high": hi,
+                       "stop": stop, "target1": t1, "target2": t2, "invalidation": ""}],
+        "trend_follow": {"strength": "moderate", "approach": "trend_follow", "reason": ""},
+        "rationale": dict.fromkeys(["trend", "indicators", "patterns", "fibonacci", "harmonic", "elliott"], ""),
+        "conflicts": [],
+    }
+    prompts = []
+    monkeypatch.setattr(ai, "call_claude", lambda prompt: prompts.append(prompt) or plan)
+
+    r = client.post("/api/analyze", json={"upload_id": 1, "note": "3파 진행으로 봄"})
+    assert r.json() == {"plan_id": 1, "status": "running"}
+    got = client.get("/api/plans/1").json()
+    assert got["status"] == "done" and got["scenarios"][0]["rr"] > 0
+    assert "3파 진행으로 봄" in prompts[0] and "[본인 엘리엇 카운트" in prompts[0]
+    assert [x["plan_id"] for x in client.get("/api/plans", params={"symbol": sym}).json()] == [1]
