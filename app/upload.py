@@ -35,8 +35,14 @@ def parse_filename(name):
 
 
 def _bar_gap_ok(times, tf):
-    """봉 간격으로 파일 이름의 주기를 한 번 더 확인한다. 가장 많이 나온 간격을 본다."""
-    gap = int(times.diff().dropna().mode().iloc[0])
+    """봉 간격으로 파일 이름의 주기를 한 번 더 확인한다. 가장 많이 나온 간격을 본다.
+    1시간·4시간봉은 장 마감·주말 공백(12시간 이상)을 빼고 본다(주식·미니코스피 정규장)."""
+    gaps = times.diff().dropna()
+    if tf in ("60", "240"):
+        gaps = gaps[gaps < 12 * 3600]
+        if gaps.empty:
+            return False
+    gap = int(gaps.mode().iloc[0])
     if tf == "1M":
         return 28 * 86400 <= gap <= 31 * 86400
     return gap == _SECONDS[tf]
@@ -98,10 +104,29 @@ def parse_csv(data, tf):
     return df, warnings
 
 
+KST = dt.timezone(dt.timedelta(hours=9))
+REOPEN_HOUR = 7  # 주말 뒤 가장 먼저 열리는 CME가 월요일 07:00(한국시간, 서머타임)에 개장
+
+
+def _bar_month(ts):
+    """월봉 시각이 전날 세션 시작(예: CME 22:00 UTC)으로 찍혀도 그 달로 읽히게 12시간 민다."""
+    d = dt.datetime.fromtimestamp(ts + 12 * 3600, dt.timezone.utc)
+    return d.year, d.month
+
+
 def _next_month(ts):
-    d = dt.datetime.fromtimestamp(ts, dt.timezone.utc)
-    y, m = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
+    y, m = _bar_month(ts)
+    y, m = (y + 1, 1) if m == 12 else (y, m + 1)
     return calendar.timegm((y, m, 1, 0, 0, 0))
+
+
+def _weekend_monday(ts):
+    """ts가 주말(한국시간 토 00:00 ~ 월 07:00)이면 그 주말 뒤 월요일 날짜, 아니면 None."""
+    d = dt.datetime.fromtimestamp(ts, KST)
+    wd = d.weekday()
+    if wd < 5 and not (wd == 0 and d.hour < REOPEN_HOUR):
+        return None
+    return d.date() + dt.timedelta(days=(7 - wd) % 7)
 
 
 def unfinished_last_bars(last_times, uploaded_at):
@@ -109,14 +134,18 @@ def unfinished_last_bars(last_times, uploaded_at):
 
     1시간봉 마지막 봉이 끝나기 전에 올렸으면 장이 열려 있는 것으로 보고 모든 주기의 마지막 봉을 뺀다.
     장 마감·휴장 중에 올렸으면 1시간·4시간·일봉 마지막 봉은 완성, 주봉·월봉은 기간이 지났는지로 판단한다.
+    주말(토~월 개장 전)에 장이 닫힌 상태로 올렸으면 그 주의 주봉은 완성으로 보고,
+    월봉은 다음 월요일이 다음 달이면 완성으로 본다(주식·선물은 주말에 거래가 없음).
     """
     live = last_times["60"] + 3600 > uploaded_at["60"]
     result = {}
     for tf, t in last_times.items():
+        monday = None if live else _weekend_monday(uploaded_at[tf])
         if tf == "1W":
-            result[tf] = live or t + _SECONDS["1W"] > uploaded_at[tf]
+            result[tf] = live or (t + _SECONDS["1W"] > uploaded_at[tf] and monday is None)
         elif tf == "1M":
-            result[tf] = live or _next_month(t) > uploaded_at[tf]
+            month_over = monday is not None and (monday.year, monday.month) > _bar_month(t)
+            result[tf] = live or (_next_month(t) > uploaded_at[tf] and not month_over)
         else:
             result[tf] = live
     return result

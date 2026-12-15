@@ -1,11 +1,18 @@
 import calendar
+import datetime as dt
 import importlib
 
 import numpy as np
 import pytest
 
 TOKEN = "t" * 40
+KST = dt.timezone(dt.timedelta(hours=9))
 STEP = {"60": 3600, "240": 14400, "1D": 86400, "1W": 604800}
+
+
+
+def kst(*args):
+    return int(dt.datetime(*args, tzinfo=KST).timestamp())
 
 
 def make_csv(tf, n=300, end=1_796_800_000, seed=1, volume=True):
@@ -86,6 +93,23 @@ def test_unfinished_last_bars():
     live = unfinished_last_bars(last, dict.fromkeys(last, 9_000))  # 1시간봉 진행 중 → 장중
     assert all(live.values())
 
+    # 주말에 장이 닫힌 상태로 올림 (2026-10-31 토 08:00 한국시간, 금요일 장 마감 뒤)
+    up = kst(2026, 10, 31, 8, 0)
+    last = {"60": kst(2026, 10, 31, 5, 0), "240": kst(2026, 10, 31, 3, 0), "1D": kst(2026, 10, 30, 9, 0),
+            "1W": kst(2026, 10, 26, 8, 0), "1M": calendar.timegm((2026, 9, 30, 22, 0, 0))}  # 월봉은 전날 세션 시작으로 찍힘
+    assert not any(unfinished_last_bars(last, dict.fromkeys(last, up)).values())
+    # 같은 주말이라도 다음 월요일이 같은 달이면 월봉은 진행 중
+    up = kst(2026, 11, 14, 8, 0)
+    last = {"60": kst(2026, 11, 14, 5, 0), "240": kst(2026, 11, 14, 3, 0), "1D": kst(2026, 11, 13, 9, 0),
+            "1W": kst(2026, 11, 9, 8, 0), "1M": calendar.timegm((2026, 10, 31, 22, 0, 0))}
+    got = unfinished_last_bars(last, dict.fromkeys(last, up))
+    assert not got["1W"] and got["1M"]
+    # 월요일 개장 전(06:30)은 주말, 평일 저녁은 주봉 진행 중
+    last["60"] = kst(2026, 11, 16, 5, 0)
+    assert not unfinished_last_bars(last, dict.fromkeys(last, kst(2026, 11, 16, 6, 30)))["1W"]
+    last["60"], last["1W"] = kst(2026, 11, 19, 5, 0), kst(2026, 11, 16, 8, 0)
+    assert unfinished_last_bars(last, dict.fromkeys(last, kst(2026, 11, 19, 20, 0)))["1W"]
+
 
 def test_upload_flow(client):
     sym = "BINANCE_BTCUSDT.P"
@@ -157,3 +181,56 @@ def test_analyze_flow(client, monkeypatch):
     assert got["status"] == "done" and got["scenarios"][0]["rr"] > 0
     assert "3파 진행으로 봄" in prompts[0] and "[본인 엘리엇 카운트" in prompts[0]
     assert [x["plan_id"] for x in client.get("/api/plans", params={"symbol": sym}).json()] == [1]
+
+
+def session_times(tf, n, opens, end_day, tz_hours):
+    """평일 정규장만 있는 시장의 봉 시각. opens: 그 거래소 시간으로 하루 안의 봉 시작 (시, 분)."""
+    tz = dt.timezone(dt.timedelta(hours=tz_hours))
+    day, out = end_day, []
+    while len(out) < n:
+        if day.weekday() < 5:
+            if tf == "1D":
+                out.append(calendar.timegm(day.timetuple()))
+            else:
+                out += [int(dt.datetime(day.year, day.month, day.day, h, m, tzinfo=tz).timestamp())
+                        for h, m in reversed(opens)]
+        day -= dt.timedelta(days=1)
+    return sorted(out[:n])
+
+
+def csv_from_times(times, seed=3):
+    rng = np.random.default_rng(seed)
+    n = len(times)
+    close = 400 + np.cumsum(rng.normal(0, 2, n))
+    open_ = np.r_[close[0], close[:-1]]
+    high = np.maximum(open_, close) + rng.uniform(0, 1, n)
+    low = np.minimum(open_, close) - rng.uniform(0, 1, n)
+    rows = [f"{t},{o:.2f},{h:.2f},{lo:.2f},{c:.2f},100" for t, o, h, lo, c in zip(times, open_, high, low, close)]
+    return ("time,open,high,low,close,Volume\n" + "\n".join(rows)).encode()
+
+
+def test_regular_session_markets(client):
+    """주말·장 마감 공백이 있는 미니코스피 정규장(08:45~15:45)과 미국 주식 정규장 모양 CSV."""
+    end = dt.date(2026, 12, 11)  # 금요일
+    sessions = {  # 종목: (거래소 시간대, 1시간봉 시작, 4시간봉 시작)
+        "KRX_MKI1": (9, [(8 + i, 45) for i in range(7)], [(8, 45), (12, 45)]),
+        "NASDAQ_AAPL": (-5, [(9 + i, 30) for i in range(7)], [(9, 30), (13, 30)]),
+    }
+    for sym, (tz_hours, opens60, opens240) in sessions.items():
+        weeks = [calendar.timegm((2026, 12, 7, 0, 0, 0)) - 604800 * i for i in range(299, -1, -1)]
+        months = [calendar.timegm((2002 + m // 12, m % 12 + 1, 1, 0, 0, 0)) for m in range(300)]
+        files = {
+            "60": session_times("60", 300, opens60, end, tz_hours),
+            "240": session_times("240", 300, opens240, end, tz_hours),
+            "1D": session_times("1D", 300, [], end, tz_hours),
+            "1W": weeks,
+            "1M": months,
+        }
+        upload = [("files", (f"{sym}, {tf}.csv", csv_from_times(t), "text/csv")) for tf, t in files.items()]
+        r = client.post("/api/upload", files=upload)
+        assert r.status_code == 200 and r.json()["rejected"] == [], r.json()
+        res = r.json()["results"][0]
+        assert res["status"] == "ready", res
+        a = client.get(f"/api/uploads/{res['upload_id']}").json()["analysis"]
+        assert set(a["timeframes"]) == {"1M", "1W", "1D", "240", "60"}
+        assert a["timeframes"]["60"]["candidates"]
