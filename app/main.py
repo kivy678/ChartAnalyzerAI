@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import time
+import uuid
 
 from dotenv import load_dotenv
 
@@ -13,7 +14,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPExcepti
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from pydantic import BaseModel, Field, ValidationError, field_validator  # noqa: E402
 
-from . import ai, analyze, db, journal, upload  # noqa: E402
+from . import ai, analyze, chat, db, journal, upload  # noqa: E402
 
 API_TOKEN = os.environ.get("API_TOKEN", "")
 if len(API_TOKEN) < 32:
@@ -372,3 +373,140 @@ async def post_webhook(request: Request):
 def get_alerts(limit: int = Query(default=20, ge=1, le=200)):
     with db.connect() as con:
         return [dict(r) for r in db.list_alerts(con, limit)]
+
+
+class ChatIn(BaseModel):
+    symbol: str = Field(min_length=1, max_length=100)
+    plan_id: int | None = None
+    title: str = Field(default="", max_length=200)
+
+
+class MessageIn(BaseModel):
+    content: str = Field(min_length=1, max_length=20000)
+
+
+class Point(BaseModel):
+    time: int
+    price: float
+
+
+class DrawingIn(BaseModel):
+    symbol: str = Field(min_length=1, max_length=100)
+    plan_id: int | None = None
+    chat_id: int | None = None
+    kind: str
+    points: list[Point]
+    label: str = Field(default="", max_length=100)
+
+
+class DrawingPatch(BaseModel):
+    points: list[Point] | None = None
+    label: str | None = Field(default=None, max_length=100)
+    state: str | None = None
+
+
+def _chat_out(row):
+    return {"chat_id": row["id"], "symbol": row["symbol"], "plan_id": row["plan_id"], "title": row["title"],
+            "created_at": row["created_at"], "updated_at": row["updated_at"]}
+
+
+def _drawing_out(row):
+    out = dict(row)
+    out["points"] = json.loads(row["points"])
+    return out
+
+
+@app.get("/api/chats", dependencies=[Depends(auth)])
+def get_chats(symbol: str | None = None):
+    with db.connect() as con:
+        return [_chat_out(r) for r in db.list_chats(con, symbol)]
+
+
+@app.post("/api/chats", dependencies=[Depends(auth)])
+def post_chat(body: ChatIn):
+    now = int(time.time())
+    with db.connect() as con:
+        if body.plan_id is not None:
+            plan = db.get_plan(con, body.plan_id)
+            if plan is None or plan["symbol"] != body.symbol:
+                raise HTTPException(status_code=404, detail="그 종목의 계획서가 없습니다")
+        title = body.title or f"{body.symbol} {dt.datetime.now(KST):%m/%d %H:%M}"
+        chat_id = db.create_chat(con, body.symbol, body.plan_id, title, str(uuid.uuid4()), now)
+        return _chat_out(db.get_chat(con, chat_id))
+
+
+@app.post("/api/chats/{chat_id}/messages", dependencies=[Depends(auth)])
+def post_message(chat_id: int, body: MessageIn, tasks: BackgroundTasks):
+    now = int(time.time())
+    with db.connect() as con:
+        if db.get_chat(con, chat_id) is None:
+            raise HTTPException(status_code=404, detail="대화가 없습니다")
+        if db.writing_message(con, chat_id):
+            raise HTTPException(status_code=409, detail="답을 쓰는 중입니다")
+        user_id = db.add_message(con, chat_id, "user", body.content, "done", now)
+        message_id = db.add_message(con, chat_id, "assistant", "", "writing", now)
+    tasks.add_task(chat.reply, chat_id, message_id, body.content)
+    return {"user_message_id": user_id, "message_id": message_id}
+
+
+@app.get("/api/chats/{chat_id}/messages", dependencies=[Depends(auth)])
+def get_messages(chat_id: int, since: int = 0):
+    with db.connect() as con:
+        if db.get_chat(con, chat_id) is None:
+            raise HTTPException(status_code=404, detail="대화가 없습니다")
+        return [{k: r[k] for k in ("id", "role", "content", "status", "error", "created_at", "updated_at")}
+                for r in db.list_messages(con, chat_id, since)]
+
+
+def _check_points(kind, points):
+    if kind not in chat.POINTS:
+        raise HTTPException(status_code=400, detail="kind는 hline, trendline, zone, wave_label 중 하나입니다")
+    if len(points) != chat.POINTS[kind]:
+        raise HTTPException(status_code=400, detail=f"{kind}는 점이 {chat.POINTS[kind]}개여야 합니다")
+
+
+@app.get("/api/drawings", dependencies=[Depends(auth)])
+def get_drawings(symbol: str | None = None, plan_id: int | None = None):
+    with db.connect() as con:
+        return [_drawing_out(r) for r in db.list_drawings(con, symbol, plan_id)]
+
+
+@app.post("/api/drawings", dependencies=[Depends(auth)])
+def post_drawing(body: DrawingIn):
+    _check_points(body.kind, body.points)
+    now = int(time.time())
+    with db.connect() as con:
+        drawing_id = db.add_drawing(con, body.symbol, body.plan_id, body.chat_id, body.kind,
+                                    [p.model_dump() for p in body.points], body.label, "user", now)
+        return _drawing_out(db.get_drawing(con, drawing_id))
+
+
+@app.patch("/api/drawings/{drawing_id}", dependencies=[Depends(auth)])
+def patch_drawing(drawing_id: int, body: DrawingPatch):
+    now = int(time.time())
+    with db.connect() as con:
+        row = db.get_drawing(con, drawing_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="작도가 없습니다")
+        values = {}
+        if body.points is not None:
+            _check_points(row["kind"], body.points)
+            values["points"] = [p.model_dump() for p in body.points]
+        if body.label is not None:
+            values["label"] = body.label
+        if body.state is not None:
+            if body.state != "adopted" or row["state"] != "suggested":
+                raise HTTPException(status_code=400, detail="state는 Claude 제안을 채택할 때 adopted로만 바꿉니다")
+            values["state"] = "adopted"
+        if values:
+            db.update_drawing(con, drawing_id, values, now)
+        return _drawing_out(db.get_drawing(con, drawing_id))
+
+
+@app.delete("/api/drawings/{drawing_id}", dependencies=[Depends(auth)])
+def delete_drawing(drawing_id: int):
+    with db.connect() as con:
+        if db.get_drawing(con, drawing_id) is None:
+            raise HTTPException(status_code=404, detail="작도가 없습니다")
+        db.delete_drawing(con, drawing_id)
+    return {"ok": True}

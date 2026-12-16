@@ -1,6 +1,6 @@
 # 웹페이지용 API 명세
 
-웹페이지 개발을 백엔드와 같이 진행할 수 있도록 전체 API를 먼저 정합니다. "단계"는 설계 문서의 개발 단계이고, 1~5단계 API가 지금 동작합니다(4단계는 API 변경 없음).
+웹페이지 개발을 백엔드와 같이 진행할 수 있도록 전체 API를 먼저 정합니다. "단계"는 설계 문서의 개발 단계이고, 모든 단계의 API가 동작합니다(4단계는 API 변경 없음).
 
 ## 공통
 
@@ -191,7 +191,7 @@
 
 - 페이지를 처음 열 때 `since` 없이 부르면 이벤트 없이 현재 `cursor`만 줍니다. 그다음부터 2초마다 `since=cursor`로 부릅니다.
 - 한 번에 200개까지 주고, 더 있으면 다음 호출에 이어서 나옵니다.
-- `type`: `upload`(`{"upload_id", "symbol", "status"}`, CSV를 올릴 때마다), `plan`(`{"plan_id", "symbol", "status"}`, 작성 시작·완료·실패), `alert`(`{"alert_id", "symbol", "price", "message"}`, 트레이딩뷰 알림을 받을 때마다). 6단계에서 `chat_message`가 더해집니다.
+- `type`: `upload`(`{"upload_id", "symbol", "status"}`, CSV를 올릴 때마다), `plan`(`{"plan_id", "symbol", "status"}`, 작성 시작·완료·실패), `alert`(`{"alert_id", "symbol", "price", "message"}`, 트레이딩뷰 알림을 받을 때마다). `chat_message`(`{"chat_id", "message_id", "status", "drawings"}`, Claude 답이 끝나거나 실패할 때. `drawings`는 이번 답의 작도 제안 수).
 
 ### GET /api/instruments
 
@@ -308,18 +308,47 @@
 [{"id": 3, "symbol": "MNQ1!", "price": 26380.25, "message": "26,400 저항 터치", "received_at": 1797429600}]
 ```
 
-## 6단계 (예정)
+## 6단계 (동작함)
 
-### /api/chats
+### GET /api/chats?symbol=, POST /api/chats
 
-- `GET /api/chats?symbol=` 대화 목록
-- `POST /api/chats` 요청 `{"symbol", "plan_id", "title"}` → `{"chat_id": 3}`
-- `POST /api/chats/{id}/messages` 요청 `{"content": "…"}` → `{"message_id": 41}`. 답은 `status: writing`으로 바로 생기고 조각이 쌓입니다.
-- `GET /api/chats/{id}/messages?since=40` → `[{"id": 41, "role": "assistant", "content": "지금까지 쓴 답", "status": "writing|done|failed"}]`
+새 대화: 요청 `{"symbol": "CME_MINI_DL_MNQ1", "plan_id": 7, "title": ""}` → 대화 하나. `plan_id`·`title`은 생략할 수 있고, `title`이 없으면 종목과 시각으로 붙입니다. 목록은 최근에 말한 순서입니다.
+
+```json
+{"chat_id": 3, "symbol": "CME_MINI_DL_MNQ1", "plan_id": 7, "title": "CME_MINI_DL_MNQ1 12/16 23:10", "created_at": 1797430200, "updated_at": 1797430200}
+```
+
+- 대화마다 Claude 세션 하나를 씁니다. 첫 메시지에는 계획서(`plan_id`가 있으면), 그 업로드(없으면 그 종목의 최근 업로드)의 CSV 요약·계산 결과·엘리엇 카운트를 맥락으로 넣고, 메시지마다 그 종목의 현재 작도 목록을 같이 넘깁니다.
+- 두 번째 메시지부터는 같은 세션을 이어갑니다(`claude -p --resume`, 도구 없음, 긴 대화는 자동 요약). 서버의 세션 파일이 지워졌으면 DB에 남은 대화로 새 세션을 만들어 이어갑니다.
+
+### POST /api/chats/{id}/messages
+
+요청 `{"content": "…"}`(20000자까지) → `{"user_message_id": 41, "message_id": 42}`. `message_id`는 Claude 답이고 `status: writing`으로 바로 생깁니다. 답을 쓰는 중이면 `409`입니다.
+
+### GET /api/chats/{id}/messages?since=40
+
+`id`가 `since`보다 큰 메시지(생략하면 전부).
+
+```json
+[{"id": 41, "role": "user", "content": "…", "status": "done", "error": null, "created_at": 1797430210, "updated_at": 1797430210},
+ {"id": 42, "role": "assistant", "content": "지금까지 쓴 답", "status": "writing", "error": null, "created_at": 1797430210, "updated_at": 1797430212}]
+```
+
+- 답을 쓰는 동안 `content`가 0.5초마다 늘어납니다. 웹은 `writing`인 메시지 앞까지를 `since`로 두고 2초마다 다시 부르면 됩니다.
+- `failed`면 `error`에 이유(구독 사용량 한도, 시간 초과 등)가 있습니다. 같은 대화에서 다시 보내면 됩니다.
 
 ### /api/drawings
 
-- `GET /api/drawings?plan_id=7`
-- `POST /api/drawings` 요청 `{"plan_id", "chat_id", "kind": "hline|trendline|zone|wave_label", "points": [{"time", "price"}], "label"}`
-- `PATCH /api/drawings/{id}` 이동(`points`), 이름(`label`), Claude 제안 채택(`state: "adopted"`)
-- `DELETE /api/drawings/{id}`
+- `GET /api/drawings?symbol=&plan_id=`
+- `POST /api/drawings` 요청 `{"symbol", "plan_id", "chat_id", "kind", "points": [{"time", "price"}], "label"}` → 작도 하나(`state: "user"`)
+- `PATCH /api/drawings/{id}` 이동(`points`), 이름(`label`), Claude 제안 채택(`state: "adopted"`, `suggested`인 것만)
+- `DELETE /api/drawings/{id}` → `{"ok": true}`. Claude 제안을 지울 때도 씁니다.
+
+```json
+{"id": 9, "symbol": "CME_MINI_DL_MNQ1", "plan_id": 7, "chat_id": 3, "kind": "hline",
+ "points": [{"time": 1797429600, "price": 26400.0}], "label": "저항", "state": "suggested",
+ "created_at": 1797430230, "updated_at": 1797430230}
+```
+
+- `kind`와 점 개수: `hline` 1개, `trendline` 2개, `zone` 2개(두 가격 사이 구간), `wave_label` 1개(`label`에 파동 번호). 틀리면 `400`.
+- `state`: `user`(직접 그림), `suggested`(Claude 제안), `adopted`(제안 채택). Claude는 답 끝에 작도 블록을 붙여 제안하고, 백엔드가 블록을 떼어 내 `suggested`로 저장합니다(답 하나에 10개까지).

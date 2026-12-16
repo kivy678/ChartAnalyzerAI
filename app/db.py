@@ -97,9 +97,43 @@ CREATE TABLE IF NOT EXISTS alerts (
     message TEXT NOT NULL,
     received_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chats (
+    id INTEGER PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    plan_id INTEGER REFERENCES plans(id),
+    title TEXT NOT NULL,
+    session_id TEXT NOT NULL,      -- Claude 세션 UUID
+    started INTEGER NOT NULL DEFAULT 0,  -- Claude 세션이 만들어져 --resume으로 이어갈 수 있는지
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,            -- user, assistant
+    content TEXT NOT NULL,
+    status TEXT NOT NULL,          -- writing, done, failed
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_messages_chat ON chat_messages (chat_id, id);
+CREATE TABLE IF NOT EXISTS drawings (
+    id INTEGER PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    plan_id INTEGER REFERENCES plans(id),
+    chat_id INTEGER REFERENCES chats(id),
+    kind TEXT NOT NULL,            -- hline, trendline, zone, wave_label
+    points TEXT NOT NULL,          -- [{"time", "price"}] JSON
+    label TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,           -- user: 직접 그림, suggested: Claude 제안, adopted: 제안 채택
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS drawings_symbol ON drawings (symbol);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
-    type TEXT NOT NULL,            -- upload, plan, alert
+    type TEXT NOT NULL,            -- upload, plan, alert, chat_message
     data TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
@@ -119,6 +153,7 @@ def init():
         con.executescript(SCHEMA)
         # 서버가 꺼지면서 끝나지 못한 계획서 작성은 실패로 돌린다
         con.execute("UPDATE plans SET status = 'failed', error = '서버 재시작으로 중단됨' WHERE status = 'running'")
+        con.execute("UPDATE chat_messages SET status = 'failed', error = '서버 재시작으로 중단됨' WHERE status = 'writing'")
 
 
 def find_open_upload(con, symbol, since):
@@ -329,3 +364,84 @@ def add_alert(con, symbol, price, message, now):
 
 def list_alerts(con, limit):
     return con.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+
+def create_chat(con, symbol, plan_id, title, session_id, now):
+    cur = con.execute(
+        "INSERT INTO chats (symbol, plan_id, title, session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (symbol, plan_id, title, session_id, now, now),
+    )
+    return cur.lastrowid
+
+
+def get_chat(con, chat_id):
+    return con.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+
+
+def list_chats(con, symbol=None):
+    if symbol:
+        return con.execute("SELECT * FROM chats WHERE symbol = ? ORDER BY updated_at DESC", (symbol,)).fetchall()
+    return con.execute("SELECT * FROM chats ORDER BY updated_at DESC").fetchall()
+
+
+def set_chat_session(con, chat_id, session_id, started, now):
+    con.execute("UPDATE chats SET session_id = ?, started = ?, updated_at = ? WHERE id = ?",
+                (session_id, int(started), now, chat_id))
+
+
+def add_message(con, chat_id, role, content, status, now):
+    cur = con.execute(
+        "INSERT INTO chat_messages (chat_id, role, content, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (chat_id, role, content, status, now, now),
+    )
+    con.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
+    return cur.lastrowid
+
+
+def update_message(con, message_id, content, status, error, now):
+    con.execute("UPDATE chat_messages SET content = ?, status = ?, error = ?, updated_at = ? WHERE id = ?",
+                (content, status, error, now, message_id))
+
+
+def list_messages(con, chat_id, since=0):
+    return con.execute("SELECT * FROM chat_messages WHERE chat_id = ? AND id > ? ORDER BY id",
+                       (chat_id, since)).fetchall()
+
+
+def writing_message(con, chat_id):
+    row = con.execute("SELECT id FROM chat_messages WHERE chat_id = ? AND status = 'writing'", (chat_id,)).fetchone()
+    return row["id"] if row else None
+
+
+def add_drawing(con, symbol, plan_id, chat_id, kind, points, label, state, now):
+    cur = con.execute(
+        "INSERT INTO drawings (symbol, plan_id, chat_id, kind, points, label, state, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (symbol, plan_id, chat_id, kind, json.dumps(points), label, state, now, now),
+    )
+    return cur.lastrowid
+
+
+def get_drawing(con, drawing_id):
+    return con.execute("SELECT * FROM drawings WHERE id = ?", (drawing_id,)).fetchone()
+
+
+def list_drawings(con, symbol=None, plan_id=None):
+    sql, args = "SELECT * FROM drawings WHERE 1 = 1", []
+    if symbol:
+        sql, args = sql + " AND symbol = ?", args + [symbol]
+    if plan_id:
+        sql, args = sql + " AND plan_id = ?", args + [plan_id]
+    return con.execute(sql + " ORDER BY id", args).fetchall()
+
+
+def update_drawing(con, drawing_id, values, now):
+    """values: points, label, state 중 일부."""
+    keys = [k for k in values if k in ("points", "label", "state")]
+    sets = ", ".join(f"{k} = ?" for k in keys)
+    args = [json.dumps(values[k]) if k == "points" else values[k] for k in keys]
+    con.execute(f"UPDATE drawings SET {sets}, updated_at = ? WHERE id = ?", args + [now, drawing_id])
+
+
+def delete_drawing(con, drawing_id):
+    con.execute("DELETE FROM drawings WHERE id = ?", (drawing_id,))
