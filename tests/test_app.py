@@ -84,31 +84,70 @@ def test_parse_csv_without_volume_warns():
     assert any("Volume" in w for w in warnings)
 
 
-def test_unfinished_last_bars():
+def cme_times(first, last):
+    """CME 선물 모양: 일요일 23:00 UTC 개장, 매일 22:00 UTC 1시간 휴장, 금요일 22:00 UTC 마감. 일봉은 세션 시작 시각."""
+    t60, t1d = [], []
+    t = calendar.timegm(first.timetuple())
+    while t <= calendar.timegm(last.timetuple()):
+        d = dt.datetime.fromtimestamp(t, dt.timezone.utc)
+        closed = d.weekday() == 5 or (d.weekday() == 4 and d.hour >= 22) or (d.weekday() == 6 and d.hour < 23)
+        if not closed and d.hour != 22:
+            t60.append(t)
+            if d.hour == 23:
+                t1d.append(t)
+        t += 3600
+    return t60, t1d
+
+
+def krx_times(first, last):
+    """미니코스피 모양: 전 거래일 18:00~05:00 야간장 + 08:45~15:45 주간장. 일봉은 전날 18:00 시작."""
+    t60, t1d = [], []
+    day = first
+    while day <= last:
+        if day.weekday() < 5:
+            prev = day - dt.timedelta(days=3 if day.weekday() == 0 else 1)
+            night = kst(prev.year, prev.month, prev.day, 18, 0)
+            t1d.append(night)
+            t60 += [night + 3600 * i for i in range(11)]
+            t60 += [kst(day.year, day.month, day.day, 8, 45) + 3600 * i for i in range(8)]
+        day += dt.timedelta(days=1)
+    return t60, t1d
+
+
+def check_bars(t60, t1d, t1w, t1m, data_until, upload):
     from app.upload import unfinished_last_bars
 
-    last = {"60": 10_000 - 3600, "240": 10_000 - 14400, "1D": 0, "1W": 0, "1M": 0}
-    closed = unfinished_last_bars(last, dict.fromkeys(last, 10_000))  # 1시간봉 끝난 뒤 → 휴장
-    assert closed == {"60": False, "240": False, "1D": False, "1W": True, "1M": True}
-    live = unfinished_last_bars(last, dict.fromkeys(last, 9_000))  # 1시간봉 진행 중 → 장중
-    assert all(live.values())
+    t60 = [t for t in t60 if t <= data_until]
+    times = {"60": t60, "240": [t60[-1]], "1D": [t for t in t1d if t <= data_until], "1W": [t1w], "1M": [t1m]}
+    got = unfinished_last_bars(times, dict.fromkeys(times, upload))
+    return "".join("진" if got[tf] else "완" for tf in ("60", "240", "1D", "1W", "1M"))
 
-    # 주말에 장이 닫힌 상태로 올림 (2026-10-31 토 08:00 한국시간, 금요일 장 마감 뒤)
-    up = kst(2026, 10, 31, 8, 0)
-    last = {"60": kst(2026, 10, 31, 5, 0), "240": kst(2026, 10, 31, 3, 0), "1D": kst(2026, 10, 30, 9, 0),
-            "1W": kst(2026, 10, 26, 8, 0), "1M": calendar.timegm((2026, 9, 30, 22, 0, 0))}  # 월봉은 전날 세션 시작으로 찍힘
-    assert not any(unfinished_last_bars(last, dict.fromkeys(last, up)).values())
-    # 같은 주말이라도 다음 월요일이 같은 달이면 월봉은 진행 중
-    up = kst(2026, 11, 14, 8, 0)
-    last = {"60": kst(2026, 11, 14, 5, 0), "240": kst(2026, 11, 14, 3, 0), "1D": kst(2026, 11, 13, 9, 0),
-            "1W": kst(2026, 11, 9, 8, 0), "1M": calendar.timegm((2026, 10, 31, 22, 0, 0))}
-    got = unfinished_last_bars(last, dict.fromkeys(last, up))
-    assert not got["1W"] and got["1M"]
-    # 월요일 개장 전(06:30)은 주말, 평일 저녁은 주봉 진행 중
-    last["60"] = kst(2026, 11, 16, 5, 0)
-    assert not unfinished_last_bars(last, dict.fromkeys(last, kst(2026, 11, 16, 6, 30)))["1W"]
-    last["60"], last["1W"] = kst(2026, 11, 19, 5, 0), kst(2026, 11, 16, 8, 0)
-    assert unfinished_last_bars(last, dict.fromkeys(last, kst(2026, 11, 19, 20, 0)))["1W"]
+
+def test_unfinished_last_bars():
+    utc = lambda *a: calendar.timegm(a + (0,) * (6 - len(a)))  # noqa: E731
+    # CME: 금요일 마감(22:00 UTC) 뒤 토요일 08:00 한국시간. 10월 월봉은 9/30 22:00 UTC에 찍힘
+    t60, t1d = cme_times(dt.date(2026, 10, 4), dt.date(2026, 10, 31))
+    oct_ = utc(2026, 9, 30, 22)
+    assert check_bars(t60, t1d, utc(2026, 10, 25, 23), oct_, utc(2026, 10, 31), kst(2026, 10, 31, 8)) == "완완완완완"
+    # 같은 주말이라도 다음 월요일이 같은 달이면 월봉은 진행 중, 월요일 개장 전(06:30)도 주말
+    t60, t1d = cme_times(dt.date(2026, 10, 25), dt.date(2026, 11, 15))
+    nov = utc(2026, 10, 31, 23)
+    assert check_bars(t60, t1d, utc(2026, 11, 8, 23), nov, utc(2026, 11, 14), kst(2026, 11, 14, 8)) == "완완완완진"
+    assert check_bars(t60, t1d, utc(2026, 11, 8, 23), nov, utc(2026, 11, 14), kst(2026, 11, 16, 6, 30)) == "완완완완진"
+    # 평일 휴장 시간(22:00 UTC)에 올리면 일봉까지 완성, 장중이면 전부 진행 중
+    data = utc(2026, 11, 11, 21)
+    assert check_bars(t60, t1d, utc(2026, 11, 8, 23), nov, data, data + 3600 + 1500) == "완완완진진"
+    assert check_bars(t60, t1d, utc(2026, 11, 8, 23), nov, data, data + 3600) == "진진진진진"  # 20분 지연 안
+
+    # 미니코스피: 15:45 마지막 봉 + 지연 20분 뒤(17:05)부터 일봉 완성
+    t60, t1d = krx_times(dt.date(2026, 11, 23), dt.date(2026, 12, 16))
+    week, dec = kst(2026, 12, 11, 18), kst(2026, 11, 30, 18)
+    assert check_bars(t60, t1d, week, dec, kst(2026, 12, 16, 16), kst(2026, 12, 16, 17, 10)) == "완완완진진"
+    assert check_bars(t60, t1d, week, dec, kst(2026, 12, 16, 16), kst(2026, 12, 16, 16, 30)) == "진진진진진"
+    # 새벽(야간장 뒤)에 올리면 야간장만 든 일봉은 진행 중
+    assert check_bars(t60, t1d, week, dec, kst(2026, 12, 16, 4), kst(2026, 12, 16, 7)) == "완완진진진"
+    # 토요일: 금요일 18시부터는 다음 주 월요일 일봉·다음 주 주봉이라 진행 중
+    assert check_bars(t60, t1d, week, dec, kst(2026, 12, 12, 4), kst(2026, 12, 12, 10)) == "완완진진진"
 
 
 def test_upload_flow(client):
@@ -234,3 +273,16 @@ def test_regular_session_markets(client):
         a = client.get(f"/api/uploads/{res['upload_id']}").json()["analysis"]
         assert set(a["timeframes"]) == {"1M", "1W", "1D", "240", "60"}
         assert a["timeframes"]["60"]["candidates"]
+
+
+def test_harmonics_json():
+    """numpy 값이 섞여도 JSON으로 저장할 수 있어야 함 (in_prz가 numpy bool이라 저장이 실패하던 문제)."""
+    import json
+
+    from app.analyze import harmonics
+
+    times = np.arange(10) * 3600
+    pivots = [(1, 100.0, "low"), (3, 200.0, "high"), (5, 138.0, "low"), (7, 169.0, "high")]
+    out = harmonics(pivots, times, np.float64(130.0))
+    assert out and out[0]["pattern"] == "gartley"
+    json.dumps(out)

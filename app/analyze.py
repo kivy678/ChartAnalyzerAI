@@ -138,7 +138,7 @@ def harmonics(pivots, times, close):
             "points": {k: _point(times, i, p) for k, i, p in (("X", ix, x), ("A", ia, a), ("B", ib, b), ("C", ic, c))},
             "ratios": {"ab_xa": _r(ab_xa, 3), "bc_ab": _r(bc_ab, 3)},
             "prz": prz,
-            "in_prz": prz[0] <= close <= prz[1],
+            "in_prz": bool(prz[0] <= close <= prz[1]),
         })
     return out
 

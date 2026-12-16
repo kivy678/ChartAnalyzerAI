@@ -1,4 +1,5 @@
 """트레이딩뷰 '차트 데이터 내보내기' CSV 파싱·검증·저장."""
+import bisect
 import calendar
 import datetime as dt
 import io
@@ -106,11 +107,12 @@ def parse_csv(data, tf):
 
 KST = dt.timezone(dt.timedelta(hours=9))
 REOPEN_HOUR = 7  # 주말 뒤 가장 먼저 열리는 CME가 월요일 07:00(한국시간, 서머타임)에 개장
+DELAY = 20 * 60  # 트레이딩뷰 지연 시세(KRX 20분, CME 10분)만큼 늦게 끝난 것으로 본다
 
 
 def _bar_month(ts):
-    """월봉 시각이 전날 세션 시작(예: CME 22:00 UTC)으로 찍혀도 그 달로 읽히게 12시간 민다."""
-    d = dt.datetime.fromtimestamp(ts + 12 * 3600, dt.timezone.utc)
+    """월봉 시각이 전달 마지막 거래일 저녁(미니코스피 야간장 18:00 등)으로 찍혀도 그 달로 읽히게 15일 민다."""
+    d = dt.datetime.fromtimestamp(ts + 15 * 86400, dt.timezone.utc)
     return d.year, d.month
 
 
@@ -129,23 +131,35 @@ def _weekend_monday(ts):
     return d.date() + dt.timedelta(days=(7 - wd) % 7)
 
 
-def unfinished_last_bars(last_times, uploaded_at):
-    """주기별 마지막 봉이 아직 진행 중인지.
+def _day_end_hours(t60, t1d):
+    """과거에 일봉의 마지막 1시간봉이었던 봉의 시각(UTC 하루 안의 초). 다음 1시간봉이 새 일봉에 들어가면 마지막 봉."""
+    return {a % 86400 for a, b in zip(t60, t60[1:])
+            if bisect.bisect_right(t1d, b) > bisect.bisect_right(t1d, a)}
 
-    1시간봉 마지막 봉이 끝나기 전에 올렸으면 장이 열려 있는 것으로 보고 모든 주기의 마지막 봉을 뺀다.
-    장 마감·휴장 중에 올렸으면 1시간·4시간·일봉 마지막 봉은 완성, 주봉·월봉은 기간이 지났는지로 판단한다.
-    주말(토~월 개장 전)에 장이 닫힌 상태로 올렸으면 그 주의 주봉은 완성으로 보고,
-    월봉은 다음 월요일이 다음 달이면 완성으로 본다(주식·선물은 주말에 거래가 없음).
+
+def unfinished_last_bars(times, uploaded_at):
+    """주기별 마지막 봉이 아직 진행 중인지. times: {주기: 봉 시각 목록(오름차순)}.
+
+    1시간봉 마지막 봉이 끝나기 전(지연 시세 20분 포함)에 올렸으면 장이 열려 있는 것으로 보고 모든 주기의 마지막 봉을 뺀다.
+    장이 닫혀 있으면 1시간·4시간봉은 완성. 일봉은 마지막 1시간봉이 평소 일봉의 마지막 봉인 시각일 때만 완성
+    (미니코스피 일봉은 전날 18시 야간장부터라, 새벽에 올리면 야간장만 든 일봉은 진행 중).
+    주봉·월봉은 기간이 지났는지로 보고, 일봉이 끝난 주말(토~월 개장 전)이면 그 주의 주봉은 완성,
+    월봉은 다음 월요일이 다음 달이면 완성으로 본다.
     """
-    live = last_times["60"] + 3600 > uploaded_at["60"]
+    t60 = times["60"]
+    live = t60[-1] + 3600 + DELAY > uploaded_at["60"]
+    day_done = not live and t60[-1] % 86400 in _day_end_hours(t60, times["1D"])
     result = {}
-    for tf, t in last_times.items():
-        monday = None if live else _weekend_monday(uploaded_at[tf])
-        if tf == "1W":
-            result[tf] = live or (t + _SECONDS["1W"] > uploaded_at[tf] and monday is None)
+    for tf, ts in times.items():
+        t, up = ts[-1], uploaded_at[tf]
+        monday = _weekend_monday(up) if day_done else None
+        if tf == "1D":
+            result[tf] = not day_done
+        elif tf == "1W":
+            result[tf] = live or (t + _SECONDS["1W"] > up and monday is None)
         elif tf == "1M":
             month_over = monday is not None and (monday.year, monday.month) > _bar_month(t)
-            result[tf] = live or (_next_month(t) > uploaded_at[tf] and not month_over)
+            result[tf] = live or (_next_month(t) > up and not month_over)
         else:
             result[tf] = live
     return result
@@ -175,13 +189,11 @@ def _analyze_if_complete(con, upload_id, symbol, now):
     rows = {r["timeframe"]: r for r in db.list_files(con, upload_id)}
     if any(tf not in rows for tf in TIMEFRAMES):
         return
+    frames = {tf: pd.DataFrame([dict(b) for b in db.load_bars(con, r["id"])]) for tf, r in rows.items()}
     dropped = unfinished_last_bars(
-        {tf: r["last_time"] for tf, r in rows.items()}, {tf: r["uploaded_at"] for tf, r in rows.items()}
+        {tf: df["time"].tolist() for tf, df in frames.items()}, {tf: r["uploaded_at"] for tf, r in rows.items()}
     )
-    frames = {}
-    for tf, r in rows.items():
-        df = pd.DataFrame([dict(b) for b in db.load_bars(con, r["id"])])
-        frames[tf] = df.iloc[:-1] if dropped[tf] else df
+    frames = {tf: df.iloc[:-1] if dropped[tf] else df for tf, df in frames.items()}
     db.set_analysis(con, upload_id, analyze.analyze(symbol, frames, now), dropped, now)
 
 
