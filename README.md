@@ -20,6 +20,15 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 장중에 내보내도 진행 중인 마지막 봉만 빼고 계산합니다. 다만 지연 시세 때문에 마지막 1시간봉이 시작하고 80분이 지나기 전에는 장중으로 보므로, 장 마감 직후에 내보내면 그날 일봉까지 빠집니다. 미니코스피는 17:05 이후(야간장 중에는 언제든), 미국 주식은 마감 50분 뒤부터 내보냅니다.
 
+## 트레이딩뷰 웹훅 알림
+
+트레이딩뷰는 외부에서 접속되는 HTTPS(443) 주소로만 알림을 보내고, 계정에 2단계 인증이 켜져 있어야 웹훅을 쓸 수 있습니다.
+
+1. `.env`에 `WEBHOOK_SECRET`(32자 이상)을 넣습니다.
+2. nginx·Caddy 같은 리버스 프록시로 HTTPS를 받아 이 서버로 넘기고, 실제 발신 IP를 읽도록 uvicorn을 이렇게 띄웁니다.
+   `uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1`
+3. 트레이딩뷰 알림의 웹훅 URL에 `https://<주소>/api/webhook/tradingview`를 넣고, 메시지 칸에 `docs/api.md`의 JSON을 넣습니다.
+
 ## 테스트
 
 ```bash

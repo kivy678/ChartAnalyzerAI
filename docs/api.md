@@ -1,6 +1,6 @@
 # 웹페이지용 API 명세
 
-웹페이지 개발을 백엔드와 같이 진행할 수 있도록 전체 API를 먼저 정합니다. "단계"는 설계 문서의 개발 단계이고, 1~3단계 API가 지금 동작합니다.
+웹페이지 개발을 백엔드와 같이 진행할 수 있도록 전체 API를 먼저 정합니다. "단계"는 설계 문서의 개발 단계이고, 1~5단계 API가 지금 동작합니다(4단계는 API 변경 없음).
 
 ## 공통
 
@@ -25,6 +25,7 @@
 | 3 | POST | `/api/trades/check` | 저장 전 계획 대비 확인 |
 | 3 | PATCH | `/api/trades/{id}` | 청산, 손절가 변경, 복기 메모 |
 | 5 | POST | `/api/webhook/tradingview` | 트레이딩뷰 알림 수신 (웹페이지용 아님) |
+| 5 | GET | `/api/alerts?limit=` | 최근 트레이딩뷰 알림 |
 | 6 | GET, POST | `/api/chats` | 분석 대화 목록, 새 대화 |
 | 6 | GET, POST | `/api/chats/{id}/messages?since=` | 메시지 보내기, 답 조각 조회 |
 | 6 | GET, POST, PATCH, DELETE | `/api/drawings` | 작도 |
@@ -190,7 +191,7 @@
 
 - 페이지를 처음 열 때 `since` 없이 부르면 이벤트 없이 현재 `cursor`만 줍니다. 그다음부터 2초마다 `since=cursor`로 부릅니다.
 - 한 번에 200개까지 주고, 더 있으면 다음 호출에 이어서 나옵니다.
-- `type`: `upload`(`{"upload_id", "symbol", "status"}`, CSV를 올릴 때마다), `plan`(`{"plan_id", "symbol", "status"}`, 작성 시작·완료·실패). 5·6단계에서 `alert`, `chat_message`가 더해집니다.
+- `type`: `upload`(`{"upload_id", "symbol", "status"}`, CSV를 올릴 때마다), `plan`(`{"plan_id", "symbol", "status"}`, 작성 시작·완료·실패), `alert`(`{"alert_id", "symbol", "price", "message"}`, 트레이딩뷰 알림을 받을 때마다). 6단계에서 `chat_message`가 더해집니다.
 
 ### GET /api/instruments
 
@@ -281,11 +282,31 @@
 - `win_rate`는 청산한 매매 중 손익이 0보다 큰 비율, `avg_r`·`total_r`은 R배수가 있는 청산 매매 기준입니다. 종목마다 통화가 달라서 손익 합계는 주지 않습니다.
 - `violations`는 항목별 해당 매매 수입니다.
 
-## 5단계 (예정)
+## 5단계 (동작함)
 
 ### POST /api/webhook/tradingview
 
-트레이딩뷰 알림 메시지 본문(JSON)에 `secret`을 넣습니다. 트레이딩뷰 발신 IP만 받고, 받은 알림은 `/api/updates`의 `alert` 이벤트로 웹에 전달합니다.
+트레이딩뷰가 부르는 주소이고 웹페이지는 쓰지 않습니다. `Authorization` 헤더 대신 아래 세 가지로 막습니다.
+
+- `.env`의 `WEBHOOK_SECRET`이 비어 있으면 받지 않습니다(`403`).
+- 트레이딩뷰 발신 IP 4개(52.89.214.238, 34.212.75.30, 54.218.53.128, 52.32.178.7)에서 온 요청만 받습니다(`403`).
+- 본문은 4KB까지의 JSON이고 `secret`이 `WEBHOOK_SECRET`과 같아야 합니다(`400`, `403`, `413`).
+
+트레이딩뷰 알림의 메시지 칸에 넣을 내용:
+
+```json
+{"secret": "<WEBHOOK_SECRET>", "symbol": "{{ticker}}", "price": {{close}}, "message": "26,400 저항 터치"}
+```
+
+`symbol`(100자), `price`, `message`(500자)는 생략할 수 있고, `{{ticker}}`·`{{close}}`는 트레이딩뷰가 알림 때 채웁니다. 응답은 `{"ok": true}`이고, 받은 알림은 `/api/updates`의 `alert` 이벤트로 웹에 갑니다. `secret`은 저장하지 않습니다.
+
+### GET /api/alerts?limit=20
+
+최근 알림부터 `limit`개(1~200, 기본 20). 대시보드의 "트레이딩뷰 알림" 첫 화면용이고, 그 뒤로는 `alert` 이벤트로 더합니다.
+
+```json
+[{"id": 3, "symbol": "MNQ1!", "price": 26380.25, "message": "26,400 저항 터치", "received_at": 1797429600}]
+```
 
 ## 6단계 (예정)
 

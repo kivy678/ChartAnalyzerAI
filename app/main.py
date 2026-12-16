@@ -9,15 +9,21 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Query, UploadFile  # noqa: E402
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
-from pydantic import BaseModel, Field, field_validator  # noqa: E402
+from pydantic import BaseModel, Field, ValidationError, field_validator  # noqa: E402
 
 from . import ai, analyze, db, journal, upload  # noqa: E402
 
 API_TOKEN = os.environ.get("API_TOKEN", "")
 if len(API_TOKEN) < 32:
     raise RuntimeError("API_TOKEN 환경변수(32자 이상)를 .env에 넣어 주세요")
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")  # 비우면 웹훅을 받지 않음
+if WEBHOOK_SECRET and len(WEBHOOK_SECRET) < 32:
+    raise RuntimeError("WEBHOOK_SECRET은 32자 이상이어야 합니다")
+# 트레이딩뷰 웹훅 발신 IP (https://www.tradingview.com/support/solutions/43000529348)
+TV_IPS = {"52.89.214.238", "34.212.75.30", "54.218.53.128", "52.32.178.7"}
+MAX_WEBHOOK_BYTES = 4096
 MAX_FILES = 50
 KST = dt.timezone(dt.timedelta(hours=9))
 
@@ -331,3 +337,38 @@ def get_updates(since: int | None = None):
     events = [{"id": r["id"], "type": r["type"], "data": json.loads(r["data"]), "created_at": r["created_at"]}
               for r in rows]
     return {"cursor": events[-1]["id"] if events else since, "events": events}
+
+
+class AlertIn(BaseModel):
+    secret: str
+    symbol: str = Field(default="", max_length=100)
+    price: float | None = None
+    message: str = Field(default="", max_length=500)
+
+
+@app.post("/api/webhook/tradingview")
+async def post_webhook(request: Request):
+    """트레이딩뷰 알림 수신. 헤더를 못 붙이므로 본문의 secret과 발신 IP로 막는다."""
+    if not WEBHOOK_SECRET or request.client is None or request.client.host not in TV_IPS:
+        raise HTTPException(status_code=403, detail="허용되지 않은 요청")
+    body = await request.body()
+    if len(body) > MAX_WEBHOOK_BYTES:
+        raise HTTPException(status_code=413, detail="알림 메시지가 너무 깁니다")
+    try:
+        alert = AlertIn.model_validate_json(body)
+    except ValidationError:
+        raise HTTPException(status_code=400, detail="알림 메시지는 secret이 든 JSON이어야 합니다") from None
+    if not hmac.compare_digest(alert.secret.encode(), WEBHOOK_SECRET.encode()):
+        raise HTTPException(status_code=403, detail="허용되지 않은 요청")
+    now = int(time.time())
+    with db.connect() as con:
+        alert_id = db.add_alert(con, alert.symbol, alert.price, alert.message, now)
+        db.add_event(con, "alert", {"alert_id": alert_id, "symbol": alert.symbol, "price": alert.price,
+                                    "message": alert.message}, now)
+    return {"ok": True}
+
+
+@app.get("/api/alerts", dependencies=[Depends(auth)])
+def get_alerts(limit: int = Query(default=20, ge=1, le=200)):
+    with db.connect() as con:
+        return [dict(r) for r in db.list_alerts(con, limit)]

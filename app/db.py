@@ -90,9 +90,16 @@ CREATE TABLE IF NOT EXISTS trade_stop_changes (
     new_stop REAL,
     changed_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY,
+    symbol TEXT NOT NULL,          -- 알림 메시지의 symbol (트레이딩뷰 {{ticker}} 등)
+    price REAL,
+    message TEXT NOT NULL,
+    received_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
-    type TEXT NOT NULL,            -- upload, plan
+    type TEXT NOT NULL,            -- upload, plan, alert
     data TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
@@ -312,3 +319,13 @@ def list_events(con, since, limit=200):
 
 def last_event_id(con):
     return con.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+
+
+def add_alert(con, symbol, price, message, now):
+    cur = con.execute("INSERT INTO alerts (symbol, price, message, received_at) VALUES (?, ?, ?, ?)",
+                      (symbol, price, message, now))
+    return cur.lastrowid
+
+
+def list_alerts(con, limit):
+    return con.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()

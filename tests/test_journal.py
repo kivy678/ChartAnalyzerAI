@@ -121,3 +121,26 @@ def test_updates_and_instruments(client, monkeypatch):
 
     inst = client.get("/api/instruments").json()
     assert inst[0]["symbol"] == sym and inst[0]["upload_id"] == 1 and inst[0]["plan"]["status"] == "failed"
+
+
+def test_webhook(client, monkeypatch):
+    from app import main
+
+    secret = "s" * 40
+    body = {"secret": secret, "symbol": "MNQ1!", "price": "26380.25", "message": "26,400 저항 터치"}
+    url = "/api/webhook/tradingview"
+    assert client.post(url, json=body).status_code == 403  # 웹훅 비밀 토큰 미설정
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", secret)
+    assert client.post(url, json=body).status_code == 403  # 트레이딩뷰 IP 아님
+    monkeypatch.setattr(main, "TV_IPS", {"testclient"})
+    assert client.post(url, json={**body, "secret": "x" * 40}).status_code == 403
+    assert client.post(url, content="MNQ 알림", headers={"Content-Type": "text/plain"}).status_code == 400
+    assert client.post(url, json={**body, "message": "x" * 5000}).status_code == 413
+
+    r = client.post(url, json=body, headers={"Authorization": ""})  # 웹훅은 API 토큰 없이 받음
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    alerts = client.get("/api/alerts").json()
+    assert [(a["symbol"], a["price"], a["message"]) for a in alerts] == [("MNQ1!", 26380.25, "26,400 저항 터치")]
+    ev = client.get("/api/updates", params={"since": 0}).json()["events"]
+    assert ev[-1]["type"] == "alert" and ev[-1]["data"]["alert_id"] == alerts[0]["id"]
+    assert "secret" not in ev[-1]["data"]
