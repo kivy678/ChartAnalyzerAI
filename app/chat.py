@@ -105,10 +105,10 @@ def run_claude(prompt, session_id, resume, on_text):
            "--tools", "", "--autocompact", "auto",
            "--resume" if resume else "--session-id", session_id]
     cwd = os.path.dirname(os.path.abspath(db.DB_PATH))  # --resume은 같은 폴더에서 해야 세션을 찾는다
-    with tempfile.TemporaryFile(mode="w+") as err:
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True,
-                                    cwd=cwd)
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err:
+        try:  # 윈도우 기본 cp949가 아니라 UTF-8로 주고받음
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                                    encoding="utf-8", errors="replace", cwd=cwd)
         except FileNotFoundError:
             raise RuntimeError("claude 명령을 찾을 수 없습니다 (Claude Code 설치 또는 CLAUDE_BIN 확인)") from None
         timer = threading.Timer(TIMEOUT, proc.kill)

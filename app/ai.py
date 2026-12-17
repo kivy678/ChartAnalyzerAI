@@ -97,7 +97,8 @@ def call_claude(prompt):
         "--no-session-persistence",
     ]
     try:
-        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=TIMEOUT)
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=TIMEOUT)  # 윈도우 기본 cp949가 아니라 UTF-8로 주고받음
     except FileNotFoundError:
         raise ClaudeError("claude 명령을 찾을 수 없습니다 (Claude Code 설치 또는 CLAUDE_BIN 확인)") from None
     except subprocess.TimeoutExpired:

@@ -12,6 +12,19 @@ cp .env.example .env   # API_TOKEN을 채웁니다
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
+## 윈도우 실행 파일 빌드
+
+Python 3.11 이상이 필요합니다. 저장소 폴더에서 PowerShell로 실행합니다.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+- 결과는 `dist\ChartAnalyzerAI\` 폴더입니다. 폴더째 옮겨서 씁니다.
+- 그 폴더의 `.env.example`을 `.env`로 복사하고 `API_TOKEN`을 채운 뒤 `ChartAnalyzerAI.exe`를 실행합니다. 서버 주소는 `http://127.0.0.1:8000`입니다.
+- `.env`와 `chart.db`는 실행한 폴더(현재 폴더) 기준입니다. 다른 폴더에서 실행하면 거기서 찾습니다.
+- `claude` CLI는 따로 설치합니다. npm으로 설치한 `claude.cmd`는 실행 파일에서 호출되지 않으니, 네이티브 설치(`claude.exe`)를 쓰거나 `.env`의 `CLAUDE_BIN`에 `claude.exe` 전체 경로를 적습니다.
+
 ## CSV 내보내기
 
 트레이딩뷰 차트 메뉴의 "차트 데이터 내보내기"로 종목마다 월·주·일·4시간·1시간봉 5개를 내보내고, 파일 이름을 바꾸지 않고 `POST /api/upload`로 올립니다. 그 시장의 일봉이 마감된 뒤에 내보내고, 주기마다 봉을 300개 이상 불러온 상태에서 내보냅니다.
