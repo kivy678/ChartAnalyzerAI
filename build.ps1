@@ -28,8 +28,9 @@ if ([version]$ver -lt [version]"3.11") {
 Invoke-Checked $py @("-m", "pip", "install", "--upgrade", "pip")
 Invoke-Checked $py @("-m", "pip", "install", "-r", "requirements.txt", "pyinstaller==6.22.3")
 
-# 3. 빌드. --onedir: --onefile보다 실행이 빠르고 백신 오탐이 적다
-Invoke-Checked $py @("-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--name", "ChartAnalyzerAI", "run.py")
+# 3. 빌드. --onedir: --onefile보다 실행이 빠르고 백신 오탐이 적다. 웹 화면(app/static)도 같이 넣는다
+Invoke-Checked $py @("-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--name", "ChartAnalyzerAI",
+    "--add-data", "app/static;app/static", "run.py")
 
 # 4. 설정 예시를 실행 파일 옆에 둔다
 $out = Join-Path $PSScriptRoot "dist\ChartAnalyzerAI"

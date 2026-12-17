@@ -286,3 +286,14 @@ def test_harmonics_json():
     out = harmonics(pivots, times, np.float64(130.0))
     assert out and out[0]["pattern"] == "gartley"
     json.dumps(out)
+
+
+def test_web_pages(client):
+    # 웹 화면은 토큰 없이 열리고, /api는 그대로 토큰이 필요하다
+    for path in ["/", "/upload.html", "/plan.html", "/chat.html", "/journal.html", "/settings.html",
+                 "/common.js", "/chart.js", "/style.css", "/vendor/lightweight-charts.standalone.production.js"]:
+        r = client.get(path, headers={"Authorization": ""})
+        assert r.status_code == 200, path
+    assert "ChartAnalyzerAI" in client.get("/").text
+    assert client.get("/api/instruments", headers={"Authorization": ""}).status_code == 401
+    assert client.get("/api/instruments").status_code == 200

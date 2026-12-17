@@ -1,7 +1,7 @@
 # ChartAnalyzerAI
 Chart Analysis for Stocks &amp; Crypto
 
-트레이딩뷰에서 내보낸 CSV로 기술분석을 계산하고, Claude가 다음날 대응 계획서를 만들고, 매매일지에서 계획 대비 뇌동매매를 판정하고, Claude와 대화하며 분석하는 백엔드입니다. 웹페이지는 별도로 개발하고 이 저장소의 API를 호출합니다. API는 [docs/api.md](docs/api.md)에 있습니다.
+트레이딩뷰에서 내보낸 CSV로 기술분석을 계산하고, Claude가 다음날 대응 계획서를 만들고, 매매일지에서 계획 대비 뇌동매매를 판정하고, Claude와 대화하며 분석합니다. 웹 화면(`app/static`)도 같은 서버에서 열리고, API는 [docs/api.md](docs/api.md)에 있습니다.
 
 ## 실행
 
@@ -11,6 +11,8 @@ pip install -r requirements.txt
 cp .env.example .env   # API_TOKEN을 채웁니다
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
+
+브라우저에서 `http://127.0.0.1:8000/`을 열면 대시보드, CSV 올리기, 계획서, 분석 대화, 매매일지, 설정 화면이 나옵니다. 처음 한 번 `.env`의 `API_TOKEN` 값을 넣으면 그 브라우저에 저장됩니다. 차트는 [TradingView Lightweight Charts](https://github.com/tradingview/lightweight-charts)(Apache 2.0, `app/static/vendor`)로 그립니다.
 
 Claude는 API 키가 아니라 Claude 구독(Pro/Max)으로 호출합니다. 서버 PC에서 `claude`를 실행해 구독 계정으로 로그인하거나, `claude setup-token`으로 만든 토큰을 `.env`의 `CLAUDE_CODE_OAUTH_TOKEN`에 넣습니다. `ANTHROPIC_API_KEY`가 환경변수나 `.env`에 있으면 claude가 그것을 먼저 써서 API 요금이 나가므로, claude를 부를 때 빼고 넘깁니다.
 
@@ -23,7 +25,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 - 결과는 `dist\ChartAnalyzerAI\` 폴더입니다. 폴더째 옮겨서 씁니다.
-- 그 폴더의 `.env.example`을 `.env`로 복사하고 `API_TOKEN`을 채운 뒤 `ChartAnalyzerAI.exe`를 실행합니다. 서버 주소는 `http://127.0.0.1:8000`입니다.
+- 그 폴더의 `.env.example`을 `.env`로 복사하고 `API_TOKEN`을 채운 뒤 `ChartAnalyzerAI.exe`를 실행하고, 브라우저에서 `http://127.0.0.1:8000/`을 엽니다.
 - `.env`와 `chart.db`는 실행한 폴더(현재 폴더) 기준입니다. 다른 폴더에서 실행하면 거기서 찾습니다.
 - `claude` CLI는 따로 설치합니다. npm으로 설치한 `claude.cmd`는 실행 파일에서 호출되지 않으니, 네이티브 설치(`claude.exe`)를 쓰거나 `.env`의 `CLAUDE_BIN`에 `claude.exe` 전체 경로를 적습니다.
 

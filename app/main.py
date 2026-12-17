@@ -12,6 +12,7 @@ load_dotenv()
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field, ValidationError, field_validator  # noqa: E402
 
 from . import ai, analyze, chat, db, journal, upload  # noqa: E402
@@ -510,3 +511,7 @@ def delete_drawing(drawing_id: int):
             raise HTTPException(status_code=404, detail="작도가 없습니다")
         db.delete_drawing(con, drawing_id)
     return {"ok": True}
+
+
+# 웹 화면(app/static). API 경로보다 뒤에 붙여야 /api/...가 먼저 잡힌다
+app.mount("/", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static"), html=True), name="web")

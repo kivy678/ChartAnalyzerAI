@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>분석 대화 · ChartAnalyzerAI</title>
+<link rel="stylesheet" href="style.css">
+<script src="common.js"></script>
+<script src="vendor/lightweight-charts.standalone.production.js"></script>
+<script src="chart.js"></script>
+</head>
+<body>
+<main>
+  <div class="chatwrap">
+    <nav aria-labelledby="list-title" class="stack">
+      <div class="blockhead" style="border-top:2px solid var(--ink);padding-top:12px">
+        <h2 id="list-title">대화 목록</h2>
+        <button type="button" class="small" id="newbtn">새 대화</button>
+      </div>
+      <form id="newform" class="stack" hidden>
+        <label>종목<select name="symbol" required></select></label>
+        <label class="inline"><input type="checkbox" name="withplan" checked> 그 종목의 최근 계획서를 맥락으로 넣기</label>
+        <button class="primary">대화 시작</button>
+      </form>
+      <ul class="plain chatlist" id="chats"></ul>
+    </nav>
+    <div class="center" id="center"><p class="muted">왼쪽에서 대화를 고르거나 새 대화를 시작하세요.</p></div>
+    <section class="talk block" aria-labelledby="talk-title" id="talk" hidden>
+      <div class="stack" style="gap:2px">
+        <h2 id="talk-title">Claude와 대화</h2>
+        <p class="small muted" id="context"></p>
+      </div>
+      <ol class="msgs" id="msgs" aria-label="대화 내용" aria-live="polite"></ol>
+      <form id="send" class="stack">
+        <label>메시지<textarea name="content" maxlength="20000" placeholder="레벨, 기법, 시나리오를 물어보세요 (Ctrl+Enter로 보내기)"></textarea></label>
+        <div class="blockhead" style="align-items:center">
+          <span class="small muted" id="sendinfo">대화와 작도는 자동 저장 · 턴·시간 제한 없음</span>
+          <button class="primary" id="sendbtn">보내기</button>
+        </div>
+      </form>
+    </section>
+  </div>
+</main>
+<script>
+startPage();
+const chatId = Number(param('id')) || null;
+let chat = null;
+let messages = [];
+let instruments = [];
+let timer = null;
+let chartApi = null;
+const DRAW_STATE = {user: '본인', suggested: 'Claude 제안', adopted: '채택'};
+
+async function loadList() {
+  const chats = await api('/api/chats');
+  $('#chats').innerHTML = chats.map(c => `<li style="padding:0"><a href="chat.html?id=${c.chat_id}"${c.chat_id === chatId ? ' aria-current="page"' : ''}>
+    <span>${esc(c.title)}</span><span class="small muted">${fmtTime(c.updated_at)}</span></a></li>`).join('')
+    || '<li class="muted">아직 대화가 없습니다.</li>';
+  return chats;
+}
+
+$('#newbtn').onclick = async () => {
+  const form = $('#newform');
+  form.hidden = !form.hidden;
+  if (form.hidden) return;
+  instruments = await api('/api/instruments');
+  form.symbol.innerHTML = instruments.map(i => `<option value="${esc(i.symbol)}">${esc(symName(i.symbol))}</option>`).join('')
+    || '<option value="">먼저 CSV를 올려 주세요</option>';
+};
+$('#newform').onsubmit = async e => {
+  e.preventDefault();
+  const f = e.target;
+  const ins = instruments.find(i => i.symbol === f.symbol.value);
+  if (!ins) return;
+  const body = {symbol: ins.symbol, title: chatTitle(ins.symbol)};
+  if (f.withplan.checked && ins.plan && ins.plan.status === 'done') body.plan_id = ins.plan.plan_id;
+  const c = await api('/api/chats', {body});
+  location.href = 'chat.html?id=' + c.chat_id;
+};
+
+async function openChat(chats) {
+  chat = chats.find(c => c.chat_id === chatId);
+  if (!chat) { $('#center').innerHTML = '<p class="err">대화를 찾을 수 없습니다.</p>'; return; }
+  const plan = chat.plan_id ? await api('/api/plans/' + chat.plan_id) : null;
+  let uploadId = plan && plan.upload_id;
+  if (!uploadId) {
+    const ins = (await api('/api/instruments')).find(i => i.symbol === chat.symbol);
+    uploadId = ins && ins.upload_id;
+  }
+  $('#context').textContent = '넣어준 맥락: ' + (plan ? `${plan.date} 계획서 · ` : '') + '계산 결과 · CSV 5개 · 현재 작도';
+  $('#center').innerHTML = `
+    <section class="block" aria-labelledby="chart-title">
+      <div class="blockhead"><h2 id="chart-title">${esc(symName(chat.symbol))}</h2>
+        ${plan ? `<a href="plan.html?id=${plan.plan_id}">${esc(plan.date)} 계획서 보기</a>` : ''}</div>
+      <div id="chart" class="stack"></div>
+    </section>
+    <section class="block" aria-labelledby="draw-title">
+      <h2 id="draw-title">작도</h2>
+      <div class="scroll"><table>
+        <thead><tr><th scope="col">작도</th><th scope="col" class="num">가격</th><th scope="col">그린 쪽</th><th scope="col"><span class="muted">작업</span></th></tr></thead>
+        <tbody id="drawings"></tbody>
+      </table></div>
+    </section>`;
+  $('#talk').hidden = false;
+  if (uploadId) {
+    const up = await api('/api/uploads/' + uploadId);
+    chartApi = makeChart($('#chart'), {uploadId, symbol: chat.symbol, analysis: up.analysis, plan,
+                                       planId: chat.plan_id, chatId, tools: true, onDrawings: showDrawings});
+  } else {
+    $('#chart').innerHTML = '<p class="muted">이 종목의 업로드가 없어 차트를 그릴 수 없습니다.</p>';
+  }
+  $('#drawings').addEventListener('click', async e => {
+    const b = e.target.closest('button');
+    if (!b || !chartApi) return;
+    if (b.dataset.adopt) await api('/api/drawings/' + b.dataset.adopt, {method: 'PATCH', body: {state: 'adopted'}});
+    if (b.dataset.del) await api('/api/drawings/' + b.dataset.del, {method: 'DELETE'});
+    chartApi.reloadDrawings();
+  });
+  messages = await api(`/api/chats/${chatId}/messages`);
+  showMessages();
+  if (messages.some(m => m.status === 'writing')) follow();
+}
+
+function showDrawings(list) {
+  $('#drawings').innerHTML = list.map(d => `<tr>
+    <th scope="row" style="font-weight:400">${KIND_NAME[d.kind]}${d.label ? ' · ' + esc(d.label) : ''}</th>
+    <td class="num">${d.points.map(p => fmtP(p.price)).join(' – ')}</td>
+    <td class="${d.state === 'suggested' ? 'warn' : ''}">${DRAW_STATE[d.state]}</td>
+    <td>${d.state === 'suggested' ? `<button type="button" class="small" data-adopt="${d.id}">채택</button> ` : ''}
+      <button type="button" class="small" data-del="${d.id}">지우기</button></td></tr>`).join('')
+    || '<tr><td colspan="4" class="muted">작도가 없습니다. 위 도구로 그리거나 Claude에게 그려 달라고 해 보세요.</td></tr>';
+}
+
+function showMessages() {
+  const box = $('#msgs');
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.innerHTML = messages.map(m => m.role === 'user'
+    ? `<li class="user">${esc(m.content)}</li>`
+    : `<li class="assistant"><span class="who">Claude${m.status === 'writing' ? ' · 작성 중' : ''}${m.status === 'failed' ? ' · 실패' : ''}</span>${esc(m.content)}${
+        m.status === 'failed' ? `<span class="err" style="display:block">${esc(m.error || '')} · 같은 대화에서 다시 보내면 됩니다.</span>` : ''}</li>`).join('')
+    || '<li class="muted">첫 메시지에는 계획서와 계산 결과가 같이 들어갑니다.</li>';
+  if (atBottom || messages.some(m => m.status === 'writing')) box.scrollTop = box.scrollHeight;
+  const writing = messages.some(m => m.status === 'writing');
+  $('#sendbtn').disabled = writing;
+  $('#sendinfo').textContent = writing ? 'Claude가 답을 쓰는 중입니다' : '대화와 작도는 자동 저장 · 턴·시간 제한 없음';
+}
+
+function follow() {  // 답을 쓰는 동안 2초마다 이어 받기
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const firstWriting = messages.find(m => m.status === 'writing');
+    const since = firstWriting ? firstWriting.id - 1 : (messages.length ? messages[messages.length - 1].id : 0);
+    try {
+      const fresh = await api(`/api/chats/${chatId}/messages?since=${since}`);
+      messages = messages.filter(m => m.id <= since).concat(fresh);
+      showMessages();
+    } catch (e) { /* 다음 차례에 다시 */ }
+    if (messages.some(m => m.status === 'writing')) follow();
+    else if (chartApi) chartApi.reloadDrawings();
+  }, 2000);
+}
+
+$('#send').onsubmit = async e => {
+  e.preventDefault();
+  const content = e.target.content.value.trim();
+  if (!content) return;
+  try {
+    await api(`/api/chats/${chatId}/messages`, {body: {content}});
+    e.target.content.value = '';
+    messages = await api(`/api/chats/${chatId}/messages`);
+    showMessages();
+    follow();
+  } catch (err) {
+    $('#sendinfo').textContent = '보내기 실패: ' + err.message;
+  }
+};
+$('#send').content.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('#send').requestSubmit();
+});
+
+loadList().then(chats => chatId ? openChat(chats) : null)
+  .catch(e => { $('#center').innerHTML = `<p class="err">${esc(e.message)}</p>`; });
+</script>
+</body>
+</html>
