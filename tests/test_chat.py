@@ -7,7 +7,9 @@ FAKE = r'''
 import json, os, sys
 d = os.environ["FAKE_DIR"]
 argv, stdin = sys.argv[1:], sys.stdin.read()
-open(os.path.join(d, "calls.jsonl"), "a").write(json.dumps({"argv": argv, "stdin": stdin}) + "\n")
+open(os.path.join(d, "calls.jsonl"), "a").write(json.dumps({"argv": argv, "stdin": stdin,
+                                                               "api_key": os.environ.get("ANTHROPIC_API_KEY"),
+                                                               "oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")}) + "\n")
 sessions = os.path.join(d, "sessions")
 known = open(sessions).read().split() if os.path.exists(sessions) else []
 if "--resume" in argv and argv[argv.index("--resume") + 1] not in known:
@@ -36,6 +38,8 @@ def setup_fake(tmp_path, monkeypatch):
     wrapper.chmod(0o755)
     monkeypatch.setenv("CLAUDE_BIN", str(wrapper))
     monkeypatch.setenv("FAKE_DIR", str(tmp_path))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")  # 있어도 claude에는 넘기지 않아야 함(구독만 사용)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "oauth-test")
 
 
 def calls(tmp_path):
@@ -61,6 +65,7 @@ def test_chat_flow(client, tmp_path, monkeypatch):
     first = calls(tmp_path)[0]
     assert "--session-id" in first["argv"] and first["argv"][first["argv"].index("--tools") + 1] == ""
     assert "[계산 결과]" in first["stdin"] and first["stdin"].endswith("[사용자]\n질문1; rm -rf /")
+    assert first["api_key"] is None and first["oauth"] == "oauth-test"
     drawings = client.get("/api/drawings", params={"symbol": sym}).json()
     assert [(d["kind"], d["state"], d["chat_id"]) for d in drawings] == [("hline", "suggested", c["chat_id"])]
     ev = client.get("/api/updates", params={"since": 0}).json()["events"][-1]

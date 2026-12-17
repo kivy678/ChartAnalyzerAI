@@ -65,19 +65,22 @@ def test_call_claude_uses_stdin_without_tools(tmp_path, monkeypatch):
     log = tmp_path / "log.json"
     fake = tmp_path / "fake_claude.py"
     fake.write_text(
-        "import json, sys\n"
-        f"open({str(log)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}))\n"
+        "import json, os, sys\n"
+        f"open({str(log)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'api_key': os.environ.get('ANTHROPIC_API_KEY'), 'oauth': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')}}))\n"
         "print(json.dumps({'type': 'result', 'is_error': False, 'result': '', 'structured_output': {'ok': 1}}))\n"
     )
     wrapper = tmp_path / "claude"
     wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {fake} \"$@\"\n")
     wrapper.chmod(0o755)
     monkeypatch.setenv("CLAUDE_BIN", str(wrapper))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")  # 있어도 claude에는 넘기지 않아야 함(구독만 사용)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "oauth-test")
 
     assert ai.call_claude("프롬프트; rm -rf /") == {"ok": 1}
     seen = json.loads(log.read_text())
     assert seen["stdin"] == "프롬프트; rm -rf /"
     assert seen["argv"][seen["argv"].index("--tools") + 1] == ""
+    assert seen["api_key"] is None and seen["oauth"] == "oauth-test"
 
     wrapper.write_text("#!/bin/sh\necho 'limit reached' >&2\nexit 1\n")
     with pytest.raises(ai.ClaudeError, match="limit reached"):

@@ -87,6 +87,15 @@ def build_prompt(symbol, analysis, elliott, note, previous_errors=None):
     return "\n".join(parts)
 
 
+# claude는 이 변수가 있으면 구독 로그인보다 먼저 써서 API 요금으로 나간다
+API_KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+
+
+def claude_env():
+    """claude에 넘길 환경. API 키 변수를 빼서 Claude 구독(claude 로그인 또는 CLAUDE_CODE_OAUTH_TOKEN)으로만 돌게 한다."""
+    return {k: v for k, v in os.environ.items() if k not in API_KEY_VARS}
+
+
 def call_claude(prompt):
     """claude -p를 도구 없이 호출해 스키마에 맞는 JSON을 돌려받는다. 프롬프트는 표준입력으로만 넘긴다."""
     cmd = [
@@ -98,7 +107,7 @@ def call_claude(prompt):
     ]
     try:
         proc = subprocess.run(cmd, input=prompt, capture_output=True, encoding="utf-8", errors="replace",
-                              timeout=TIMEOUT)  # 윈도우 기본 cp949가 아니라 UTF-8로 주고받음
+                              timeout=TIMEOUT, env=claude_env())  # 윈도우 기본 cp949가 아니라 UTF-8로 주고받음
     except FileNotFoundError:
         raise ClaudeError("claude 명령을 찾을 수 없습니다 (Claude Code 설치 또는 CLAUDE_BIN 확인)") from None
     except subprocess.TimeoutExpired:

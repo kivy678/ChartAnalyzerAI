@@ -12,6 +12,8 @@ cp .env.example .env   # API_TOKEN을 채웁니다
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
+Claude는 API 키가 아니라 Claude 구독(Pro/Max)으로 호출합니다. 서버 PC에서 `claude`를 실행해 구독 계정으로 로그인하거나, `claude setup-token`으로 만든 토큰을 `.env`의 `CLAUDE_CODE_OAUTH_TOKEN`에 넣습니다. `ANTHROPIC_API_KEY`가 환경변수나 `.env`에 있으면 claude가 그것을 먼저 써서 API 요금이 나가므로, claude를 부를 때 빼고 넘깁니다.
+
 ## 윈도우 실행 파일 빌드
 
 Python 3.11 이상이 필요합니다. 저장소 폴더에서 PowerShell로 실행합니다.
