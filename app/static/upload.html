@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSV 올리기 · ChartAnalyzerAI</title>
+<link rel="stylesheet" href="style.css">
+<script src="common.js"></script>
+</head>
+<body>
+<main>
+  <div class="titlebar">
+    <h1>CSV 올리기</h1>
+    <p class="small sub" id="now"></p>
+  </div>
+  <div class="cols">
+    <div class="wide">
+      <section class="drop" id="drop" aria-labelledby="drop-title">
+        <div class="stack" style="gap:4px">
+          <h2 id="drop-title">CSV 파일을 여기로 끌어다 놓으세요</h2>
+          <p class="sub">종목마다 월·주·일·4시간·1시간봉 5개. 여러 종목을 한 번에 올려도 되고, 종목과 주기는 파일 이름으로 알아봅니다.</p>
+        </div>
+        <label class="btn">파일 선택<input type="file" id="file" multiple accept=".csv"></label>
+      </section>
+      <p class="err" id="error" hidden></p>
+      <section class="block" aria-labelledby="files-title">
+        <div class="blockhead">
+          <h2 id="files-title">올린 파일 확인</h2>
+          <span class="small muted" id="count">시간은 한국시간</span>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead><tr>
+              <th scope="col">파일</th><th scope="col">주기</th><th scope="col" class="num">봉 수</th>
+              <th scope="col">기간</th><th scope="col">확인</th>
+            </tr></thead>
+            <tbody id="rows"><tr><td colspan="5" class="muted">이 화면에서 올린 파일이 여기에 나옵니다.</td></tr></tbody>
+          </table>
+        </div>
+        <p class="small muted">진행 중인 마지막 봉은 자동으로 빼고 그 앞 봉까지만 분석에 씁니다. 지표 열은 무시하고 시가·고가·저가·종가·거래량만 읽습니다.</p>
+      </section>
+      <div class="stack" id="start" hidden>
+        <label>메모 (선택, Claude에 같이 넘깁니다)<textarea id="note" maxlength="2000" placeholder="예: 1시간봉 3파 진행으로 봄"></textarea></label>
+        <div class="btns" style="align-items:center">
+          <button type="button" class="primary" id="analyze"></button>
+          <span class="small sub" id="startinfo"></span>
+        </div>
+      </div>
+    </div>
+    <aside class="side">
+      <section class="block" aria-labelledby="today-title">
+        <h2 id="today-title">오늘 분석 현황</h2>
+        <ul class="plain rows" id="today"></ul>
+        <p class="small muted">오늘 계획서가 없는 종목은 오늘 매매하면 일지에 '계획 없음' 뇌동으로 기록됩니다.</p>
+      </section>
+      <section class="block" aria-labelledby="howto-title">
+        <h2 id="howto-title">트레이딩뷰에서 내보내는 법</h2>
+        <ol style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px;line-height:1.6">
+          <li>주기마다 봉이 300개 넘게 보이도록 왼쪽으로 스크롤합니다.</li>
+          <li>선물 연결 시세(NQ1!, MES1!, MKI1! 등)는 차트 아래 B-ADJ(월물 조정)를 켭니다.</li>
+          <li>차트 메뉴에서 차트 데이터 내보내기를 고르고, 시간 형식은 UNIX로 둡니다. 파일 이름은 바꾸지 않습니다.</li>
+          <li>일봉 마감 뒤에 내보냅니다. 미니코스피는 17:05 이후(야간장 중에는 언제든), 미국 주식은 마감 50분 뒤부터입니다.</li>
+        </ol>
+      </section>
+    </aside>
+  </div>
+</main>
+<script>
+startPage();
+$('#now').textContent = `${todayKst()} ${fmtHM(nowTs())} · 오늘 올린 파일로만 분석합니다`;
+const uploads = {};   // upload_id → 결과 (이 화면에서 올린 것)
+let rejected = [];
+const started = {};   // upload_id → plan_id
+
+async function send(files) {
+  $('#error').hidden = true;
+  const form = new FormData();
+  [...files].forEach(f => form.append('files', f));
+  try {
+    const r = await api('/api/upload', {body: form});
+    r.results.forEach(u => { uploads[u.upload_id] = u; });
+    rejected = r.rejected;
+    render();
+  } catch (e) {
+    $('#error').textContent = '올리기 실패: ' + e.message;
+    $('#error').hidden = false;
+  }
+}
+
+function render() {
+  const list = Object.values(uploads).sort((a, b) => a.symbol.localeCompare(b.symbol));
+  const fileCount = list.reduce((n, u) => n + u.files.length, 0);
+  $('#count').textContent = `${fileCount}개 파일 · ${list.length}종목 · 시간은 한국시간`;
+  const groups = list.map(u => {
+    const have = Object.fromEntries(u.files.map(f => [f.timeframe, f]));
+    const ok = u.status === 'ready';
+    const head = `<tr class="group"><th colspan="5" scope="colgroup" style="color:var(--ink);font-size:14px">
+      <span style="font-weight:600">${esc(symName(u.symbol))}</span>
+      <span class="muted" style="font-weight:400">· ${TFS.map(t => have[t] ? TF_SHORT[t] : `<span class="warn">${TF_SHORT[t]} 없음</span>`).join(' ')}</span>
+      — <span class="${ok ? '' : 'warn'}">${ok ? '분석 준비됨' : '분석 불가 · 빠진 주기를 올려 주세요'}</span>
+      ${started[u.upload_id] ? ` · <a href="plan.html?id=${started[u.upload_id]}">계획서 보기</a>` : ''}</th></tr>`;
+    const rows = TFS.map(t => {
+      const f = have[t];
+      if (!f) return `<tr><td colspan="4" class="muted">${TF_LONG[t]} 파일 없음</td><td class="warn wrap">${TF_LONG[t]}(${t})을 내보내 함께 올려 주세요. 12시간 안에 따로 올려도 합쳐집니다.</td></tr>`;
+      const notes = [...f.warnings];
+      if (f.dropped_last) notes.push('진행 중인 마지막 봉은 뺐습니다');
+      return `<tr><td>${esc(f.filename)}</td><td>${TF_LONG[t]}</td><td class="num">${f.bar_count}</td>
+        <td class="num">${fmtBar(t, f.first_time)} – ${fmtBar(t, f.last_time)}</td>
+        <td class="wrap">${notes.length ? esc(notes.join(' · ')) : '정상'}</td></tr>`;
+    }).join('');
+    return head + rows;
+  });
+  const bad = rejected.map(r => `<tr><td>${esc(r.filename)}</td><td colspan="3" class="muted">거부</td><td class="warn wrap">${esc(r.error)}</td></tr>`);
+  $('#rows').innerHTML = groups.join('') + (bad.length ? `<tr class="group"><th colspan="5">받지 않은 파일</th></tr>${bad.join('')}` : '')
+    || '<tr><td colspan="5" class="muted">이 화면에서 올린 파일이 여기에 나옵니다.</td></tr>';
+
+  const ready = list.filter(u => u.status === 'ready' && !started[u.upload_id]);
+  const notReady = list.filter(u => u.status !== 'ready').map(u => symName(u.symbol));
+  $('#start').hidden = !ready.length;
+  $('#analyze').textContent = `준비된 ${ready.length}종목 분석 시작`;
+  $('#startinfo').textContent = notReady.length ? `${notReady.join(', ')}은 파일을 채워 올리면 이어서 분석할 수 있습니다.` : '';
+}
+
+$('#analyze').onclick = async () => {
+  const ready = Object.values(uploads).filter(u => u.status === 'ready' && !started[u.upload_id]);
+  $('#analyze').disabled = true;
+  const errors = [];
+  for (const u of ready) {
+    try {
+      const r = await api('/api/analyze', {body: {upload_id: u.upload_id, note: $('#note').value.trim() || null}});
+      started[u.upload_id] = r.plan_id;
+    } catch (e) {
+      errors.push(`${symName(u.symbol)}: ${e.message}`);
+    }
+  }
+  $('#analyze').disabled = false;
+  render();
+  loadToday();
+  if (errors.length) { $('#error').textContent = errors.join('\n'); $('#error').hidden = false; }
+};
+
+async function loadToday() {
+  const today = todayKst();
+  const [instruments, plans] = await Promise.all([api('/api/instruments'), api('/api/plans?date=' + today)]);
+  const bySymbol = {};
+  plans.forEach(p => { if (!bySymbol[p.symbol]) bySymbol[p.symbol] = p; });
+  $('#today').innerHTML = instruments.map(ins => {
+    const p = bySymbol[ins.symbol];
+    const state = p ? PLAN_STATUS[p.status] : 'CSV 안 올림';
+    return `<li><span>${esc(symName(ins.symbol))}</span>
+      ${p ? `<a href="plan.html?id=${p.plan_id}">${state}</a>` : `<span class="warn">${state}</span>`}</li>`;
+  }).join('') || '<li class="muted">아직 올린 종목이 없습니다.</li>';
+}
+
+const drop = $('#drop');
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); send(e.dataTransfer.files); });
+$('#file').addEventListener('change', e => { send(e.target.files); e.target.value = ''; });
+loadToday().catch(() => {});
+onEvents(events => { if (events.some(e => e.type === 'plan' || e.type === 'upload')) loadToday().catch(() => {}); });
+</script>
+</body>
+</html>

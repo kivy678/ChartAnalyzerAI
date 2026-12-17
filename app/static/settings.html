@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>설정 · ChartAnalyzerAI</title>
+<link rel="stylesheet" href="style.css">
+<script src="common.js"></script>
+</head>
+<body>
+<main>
+  <h1>설정</h1>
+  <section class="block" aria-labelledby="theme-title" style="max-width:640px">
+    <fieldset style="margin:0;padding:0;border:0;min-width:0">
+      <legend id="theme-title" style="padding:0 0 4px;font-size:16px;font-weight:600">화면 테마</legend>
+      <label class="inline" style="gap:16px;padding:14px 0;border-bottom:1px solid var(--line);cursor:pointer;color:var(--ink)">
+        <input type="radio" name="theme" value="light" style="width:18px;height:18px">
+        <svg aria-hidden="true" width="132" height="72" viewBox="0 0 132 72" style="flex:none;border:1px solid var(--line2)"><rect width="132" height="72" fill="#ffffff"/><rect x="10" y="10" width="56" height="6" fill="#111418"/><line x1="10" x2="122" y1="24" y2="24" stroke="#c9cdd3"/><line x1="10" x2="122" y1="40" y2="40" stroke="#c9cdd3"/><line x1="10" x2="122" y1="56" y2="56" stroke="#c9cdd3"/><rect x="84" y="28" width="6" height="18" fill="#c8102e"/><rect x="96" y="34" width="6" height="14" fill="#1d4ed8"/><rect x="108" y="30" width="6" height="20" fill="#c8102e"/></svg>
+        <span class="stack" style="gap:2px"><span style="font-size:15px;font-weight:600">흰 바탕</span>
+          <span class="sub">밝은 곳에서 보기 편합니다. 기본값입니다.</span></span>
+      </label>
+      <label class="inline" style="gap:16px;padding:14px 0;border-bottom:1px solid var(--line);cursor:pointer;color:var(--ink)">
+        <input type="radio" name="theme" value="dark" style="width:18px;height:18px">
+        <svg aria-hidden="true" width="132" height="72" viewBox="0 0 132 72" style="flex:none;border:1px solid var(--line2)"><rect width="132" height="72" fill="#121417"/><rect x="10" y="10" width="56" height="6" fill="#e6e8ec"/><line x1="10" x2="122" y1="24" y2="24" stroke="#353a44"/><line x1="10" x2="122" y1="40" y2="40" stroke="#353a44"/><line x1="10" x2="122" y1="56" y2="56" stroke="#353a44"/><rect x="84" y="28" width="6" height="18" fill="#f0616d"/><rect x="96" y="34" width="6" height="14" fill="#5b9cff"/><rect x="108" y="30" width="6" height="20" fill="#f0616d"/></svg>
+        <span class="stack" style="gap:2px"><span style="font-size:15px;font-weight:600">어두운 바탕</span>
+          <span class="sub">밤이나 트레이딩뷰 어두운 테마와 같이 볼 때 편합니다.</span></span>
+      </label>
+    </fieldset>
+    <p class="small muted" style="margin-top:4px">고르면 모든 화면에 바로 적용되고, 이 브라우저에 저장됩니다. 상승 빨강, 하락 파랑 규칙은 두 테마 모두 같습니다.</p>
+  </section>
+  <section class="block" aria-labelledby="token-title" style="max-width:640px">
+    <h2 id="token-title">API 토큰</h2>
+    <p class="small sub">서버 <code>.env</code>의 <code>API_TOKEN</code> 값입니다. 이 브라우저에만 저장됩니다.</p>
+    <form id="token" class="btns" style="align-items:center">
+      <input type="password" name="token" autocomplete="off" aria-label="API 토큰" style="flex:1 1 280px;width:auto">
+      <button class="primary">저장</button>
+      <button type="button" id="forget">지우기</button>
+    </form>
+    <p class="small" id="tokeninfo"></p>
+  </section>
+</main>
+<script>
+startPage();
+const current = document.documentElement.dataset.theme;
+document.querySelector(`input[name=theme][value=${current}]`).checked = true;
+document.querySelectorAll('input[name=theme]').forEach(r => r.addEventListener('change', () => {
+  localStorage.setItem('theme', r.value);
+  document.documentElement.dataset.theme = r.value;
+}));
+const info = () => { $('#tokeninfo').textContent = localStorage.getItem('apiToken') ? '저장된 토큰이 있습니다.' : '저장된 토큰이 없습니다.'; };
+$('#token').onsubmit = e => {
+  e.preventDefault();
+  const v = e.target.token.value.trim();
+  if (!v) return;
+  localStorage.setItem('apiToken', v);
+  e.target.token.value = '';
+  location.reload();
+};
+$('#forget').onclick = () => { localStorage.removeItem('apiToken'); info(); };
+info();
+</script>
+</body>
+</html>

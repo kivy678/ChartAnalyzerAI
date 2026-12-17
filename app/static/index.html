@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>대시보드 · ChartAnalyzerAI</title>
+<link rel="stylesheet" href="style.css">
+<script src="common.js"></script>
+</head>
+<body>
+<main>
+  <div class="titlebar">
+    <h1>오늘의 대응 계획</h1>
+    <p class="small sub" id="today"></p>
+  </div>
+  <section aria-label="오늘 요약" id="summary" style="display:flex;flex-wrap:wrap;gap:6px 32px;padding-bottom:12px;border-bottom:1px solid var(--line2)"></section>
+  <div class="cols">
+    <section class="block wide" aria-labelledby="plans-title">
+      <div class="blockhead">
+        <h2 id="plans-title">종목별 계획</h2>
+        <span class="small muted">가격은 올린 CSV의 1시간봉 마지막 완성 봉 종가</span>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr>
+            <th scope="col">종목</th><th scope="col" class="num">기준 종가</th><th scope="col">기준 봉</th>
+            <th scope="col">판단</th><th scope="col">방향</th><th scope="col" class="num">진입 구간</th>
+            <th scope="col" class="num">손절</th><th scope="col" class="num">익절 1 · 2</th><th scope="col" class="num">손익비</th>
+            <th scope="col"><span class="muted">상세</span></th>
+          </tr></thead>
+          <tbody id="rows"><tr><td colspan="10" class="muted">불러오는 중</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+    <aside class="side">
+      <section class="block" aria-labelledby="jobs-title">
+        <h2 id="jobs-title">오늘 분석 작업</h2>
+        <ul class="plain rows" id="jobs"></ul>
+        <a class="btn" href="upload.html">CSV 올리기</a>
+      </section>
+    </aside>
+  </div>
+</main>
+<script>
+startPage();
+$('#today').textContent = `${todayKst()} · 오늘 올린 CSV 기준`;
+
+async function load() {
+  const today = todayKst();
+  const [instruments, plans, trades] = await Promise.all([
+    api('/api/instruments'), api('/api/plans'), api(`/api/trades?from=${today}&to=${today}`)]);
+  const latest = {};  // 종목별 가장 최근 계획서 (목록이 최신순)
+  plans.forEach(p => { if (!latest[p.symbol]) latest[p.symbol] = p; });
+
+  let go = 0, wait = 0, missing = [];
+  const groups = {};
+  instruments.forEach(ins => {
+    const plan = latest[ins.symbol];
+    const todays = plan && plan.date === today ? plan : null;
+    if (todays && todays.status === 'done') todays.trade === 'go' ? go++ : wait++;
+    if (!todays) missing.push(symName(ins.symbol));
+    (groups[symGroup(ins.symbol)] = groups[symGroup(ins.symbol)] || []).push(row(ins, todays, plan));
+  });
+
+  const impulsive = trades.trades.filter(t => t.impulsive).length;
+  $('#summary').innerHTML = `
+    <span>오늘 계획 <strong class="strong">진행 <span class="num">${go}</span> · 관망 <span class="num">${wait}</span></strong>
+      <span class="muted">(${instruments.length}종목)</span></span>
+    ${missing.length ? `<span>오늘 계획 없음 <strong class="strong"><span class="num">${missing.length}</span>종목</strong>
+      <span class="warn">${esc(missing.join(', '))}, 오늘 매매하면 '계획 없음'</span> <a href="upload.html">CSV 올리기</a></span>` : ''}
+    <span>오늘 매매 <strong class="strong"><span class="num">${trades.trades.length}</span>건</strong>
+      ${impulsive ? `<span class="warn">뇌동 ${impulsive}건</span>` : ''}
+      <span class="muted">· 계획 매매 ${trades.trades.length - impulsive}건</span></span>`;
+
+  $('#rows').innerHTML = instruments.length
+    ? GROUP_ORDER.filter(g => groups[g]).map(g =>
+        `<tr class="group"><th colspan="10" scope="colgroup">${g}</th></tr>${groups[g].join('')}`).join('')
+    : '<tr><td colspan="10" class="muted">아직 올린 CSV가 없습니다. <a href="upload.html">CSV 올리기</a></td></tr>';
+
+  const jobs = plans.filter(p => p.date === today);
+  $('#jobs').innerHTML = jobs.length ? jobs.map(p => `
+    <li><span><span class="num muted">${fmtHM(p.created_at)}</span>  <a href="plan.html?id=${p.plan_id}">${esc(symName(p.symbol))}</a></span>
+      <span class="${p.status === 'failed' ? 'warn' : 'sub'}">${PLAN_STATUS[p.status]}</span></li>`).join('')
+    : '<li class="muted">오늘 작성한 계획서가 없습니다.</li>';
+}
+
+function row(ins, todays, plan) {
+  const name = `<td><span style="font-weight:500">${esc(symName(ins.symbol))}</span></td>
+    <td class="num">${fmtP(ins.last_close)}</td><td class="num">${fmtTime(ins.last_time)}</td>`;
+  const link = plan ? `<td><a href="plan.html?id=${plan.plan_id}" aria-label="${esc(symName(ins.symbol))} 계획서 보기">보기</a></td>` : '<td></td>';
+  if (!todays) {
+    return `<tr>${name}<td><span class="strong warn">계획 없음</span></td>
+      <td colspan="5" class="muted">오늘 계획서가 없습니다${plan ? ` (마지막 ${esc(plan.date)})` : ''}. 이대로 매매하면 뇌동으로 기록됩니다.</td>
+      <td><a href="upload.html">CSV 올리기</a></td></tr>`;
+  }
+  if (todays.status !== 'done') {
+    return `<tr>${name}<td class="${todays.status === 'failed' ? 'warn' : ''}">${PLAN_STATUS[todays.status]}</td>
+      <td colspan="5" class="muted">${todays.status === 'failed' ? esc(todays.error || '') : 'Claude가 계획서를 쓰는 중입니다'}</td>${link}</tr>`;
+  }
+  const s = primaryScenario(todays);
+  if (todays.trade !== 'go' || !s) {
+    return `<tr class="muted">${name}<td>관망</td><td>${DIRECTION[todays.direction] || '중립'}</td>
+      <td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>${link}</tr>`;
+  }
+  return `<tr>${name}<td><span class="strong">진행</span></td>
+    <td class="${SIDE_CLASS[s.side]}" style="font-weight:500">${SIDE[s.side]}</td>
+    <td class="num">${fmtZone(s.entry_low, s.entry_high)}</td><td class="num">${fmtP(s.stop)}</td>
+    <td class="num">${fmtP(s.target1)} · ${fmtP(s.target2)}</td><td class="num">${s.rr == null ? '—' : s.rr.toFixed(1) + 'R'}</td>${link}</tr>`;
+}
+
+load().catch(e => { $('#rows').innerHTML = `<tr><td colspan="10" class="err">${esc(e.message)}</td></tr>`; });
+onEvents(events => { if (events.some(e => e.type === 'upload' || e.type === 'plan')) load().catch(() => {}); });
+</script>
+</body>
+</html>

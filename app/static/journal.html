@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>매매일지 · ChartAnalyzerAI</title>
+<link rel="stylesheet" href="style.css">
+<script src="common.js"></script>
+</head>
+<body>
+<main>
+  <div class="titlebar" style="align-items:flex-end">
+    <h1>매매일지</h1>
+    <form id="filter" class="btns" style="align-items:flex-end;gap:12px">
+      <label>기간<select name="period" style="width:auto">
+        <option value="month" selected>이번 달</option><option value="30">지난 30일</option><option value="all">전체</option></select></label>
+      <label>종목<select name="symbol" style="width:auto"><option value="">전체</option></select></label>
+      <label class="inline" style="min-height:40px"><input type="checkbox" name="impulsive"> 뇌동만 보기</label>
+    </form>
+  </div>
+  <section aria-label="요약" class="cols" style="gap:24px 40px">
+    <div class="wide" style="gap:8px">
+      <table>
+        <thead><tr><th scope="col">구분</th><th scope="col" class="num">건수</th><th scope="col" class="num">청산</th>
+          <th scope="col" class="num">승률</th><th scope="col" class="num">평균</th><th scope="col" class="num">누적</th></tr></thead>
+        <tbody id="stats"></tbody>
+      </table>
+    </div>
+    <div class="side" style="gap:4px">
+      <h2>뇌동 위반 항목</h2>
+      <ul class="plain rows" id="violations"></ul>
+    </div>
+  </section>
+  <div class="cols">
+    <section class="block wide" aria-labelledby="list-title">
+      <div class="blockhead"><h2 id="list-title">매매 내역</h2><span class="small muted" id="listinfo">행을 누르면 청산·손절 변경·복기를 적을 수 있습니다</span></div>
+      <div class="scroll"><table>
+        <thead><tr><th scope="col">진입 시각</th><th scope="col">종목</th><th scope="col">방향</th><th scope="col" class="num">수량</th>
+          <th scope="col" class="num">진입</th><th scope="col" class="num">청산</th><th scope="col" class="num">손익</th>
+          <th scope="col" class="num">R</th><th scope="col">계획 준수</th></tr></thead>
+        <tbody id="trades"></tbody>
+      </table></div>
+    </section>
+    <aside class="side">
+      <section class="block" id="manage" hidden aria-labelledby="manage-title"></section>
+      <section class="block" aria-labelledby="form-title">
+        <h2 id="form-title">매매 기록</h2>
+        <form id="trade" class="stack" autocomplete="off">
+          <label>종목<input name="symbol" list="symbols" required placeholder="업로드한 CSV의 종목"></label>
+          <datalist id="symbols"></datalist>
+          <div class="btns" role="radiogroup" aria-label="방향" style="gap:16px">
+            <label class="inline"><input type="radio" name="side" value="long" checked> 롱</label>
+            <label class="inline"><input type="radio" name="side" value="short"> 숏</label>
+          </div>
+          <div class="fields">
+            <label>수량<input name="qty" class="num" inputmode="decimal" value="1" required></label>
+            <label>포인트당 금액<input name="point_value" class="num" inputmode="decimal" value="1" required></label>
+          </div>
+          <label>진입 시각<input type="datetime-local" name="entry_time" required></label>
+          <div class="fields">
+            <label>진입가<input name="entry_price" class="num" inputmode="decimal" required></label>
+            <label>손절가<input name="stop" class="num" inputmode="decimal"></label>
+            <label>익절가<input name="target" class="num" inputmode="decimal"></label>
+          </div>
+          <label>진입 근거<textarea name="reason" maxlength="2000"></textarea></label>
+          <label>감정 메모<input name="emotion" maxlength="2000"></label>
+          <label>트레이딩뷰 스냅샷 링크<input type="url" name="snapshot_url" placeholder="https://www.tradingview.com/x/..."></label>
+          <div id="check" aria-live="polite" class="stack" style="gap:6px"></div>
+          <div class="btns"><button class="primary">저장</button><button type="reset">비우기</button></div>
+        </form>
+      </section>
+    </aside>
+  </div>
+</main>
+<script>
+startPage();
+const VIOLATION = {no_plan: '계획 없음', plan_wait: '관망인데 진입', opposite: '계획과 반대 방향', outside_zone: '진입 구간 밖',
+                   stop_missing: '손절 미설정', stop_wider: '손절이 계획보다 멂', stop_moved_away: '보유 중 손절을 불리하게 이동'};
+// 포인트당 금액 기본값 (한 번 쓰면 종목별로 이 브라우저에 기억)
+const POINT_VALUE = {MES: 5, ES: 50, MNQ: 2, NQ: 20, M2K: 5, RTY: 50, MYM: 0.5, YM: 5, MGC: 10, GC: 100,
+                     MCL: 100, CL: 1000, ZN: 1000, ZB: 1000, MKI: 50000};
+let trades = [];
+let selected = null;
+
+function num(v) { const s = String(v ?? '').replace(/,/g, '').trim(); return s === '' ? null : Number(s); }
+function fmtSigned(v) { return v == null ? '—' : (v > 0 ? '+' : v < 0 ? '−' : '') + fmtP(Math.abs(v)); }
+function pct(v) { return v == null ? '—' : Math.round(v * 100) + '%'; }
+
+function period() {
+  const p = $('#filter').period.value;
+  if (p === 'all') return '';
+  const now = nowTs();
+  const from = p === 'month' ? todayKst().slice(0, 8) + '01' : fmtDate(now - 30 * 86400);
+  return `from=${from}&to=${todayKst()}`;
+}
+
+async function load() {
+  const f = $('#filter');
+  const q = [period(), f.symbol.value ? 'symbol=' + enc(f.symbol.value) : '', f.impulsive.checked ? 'impulsive=true' : '']
+    .filter(Boolean).join('&');
+  const r = await api('/api/trades' + (q ? '?' + q : ''));
+  trades = r.trades;
+  const st = r.stats;
+  const statRow = (name, s) => `<tr><th scope="row" style="font-weight:400">${name}</th><td class="num">${s.count}</td><td class="num">${s.closed}</td>
+    <td class="num">${pct(s.win_rate)}</td><td class="num">${fmtR(s.avg_r)}</td><td class="num">${fmtR(s.total_r)}</td></tr>`;
+  $('#stats').innerHTML = statRow('계획 매매', st.planned) + statRow('<span class="warn">뇌동 매매</span>', st.impulsive);
+  $('#violations').innerHTML = Object.entries(VIOLATION).map(([k, n]) =>
+    `<li><span>${n}</span><span class="num ${st.violations[k] ? 'warn' : 'muted'}">${st.violations[k] || 0}</span></li>`).join('');
+  $('#trades').innerHTML = trades.map(t => `<tr class="click${selected === t.id ? ' sel' : ''}" data-id="${t.id}">
+    <td class="num">${fmtTime(t.entry_time)}</td><td>${esc(symName(t.symbol))}</td>
+    <td class="${SIDE_CLASS[t.side]}">${SIDE[t.side]}</td><td class="num">${fmtP(t.qty)}</td><td class="num">${fmtP(t.entry_price)}</td>
+    <td class="num">${t.exit_price == null ? '<span class="muted">보유 중</span>' : fmtP(t.exit_price)}</td>
+    <td class="num">${fmtSigned(t.pnl)}</td><td class="num">${fmtR(t.r_multiple)}</td>
+    <td class="wrap">${t.impulsive ? `<span class="warn strong">뇌동</span> <span class="small muted">${t.violations.map(v => VIOLATION[v.code]).join(', ')}</span>` : '준수'}</td>
+  </tr>`).join('') || '<tr><td colspan="9" class="muted">이 기간에 기록한 매매가 없습니다.</td></tr>';
+  if (selected) showManage(trades.find(t => t.id === selected));
+}
+
+async function loadSymbols() {
+  const instruments = await api('/api/instruments');
+  const syms = instruments.map(i => i.symbol);
+  $('#symbols').innerHTML = syms.map(s => `<option value="${esc(s)}">${esc(symName(s))}</option>`).join('');
+  $('#filter').symbol.innerHTML = '<option value="">전체</option>' + syms.map(s => `<option value="${esc(s)}">${esc(symName(s))}</option>`).join('');
+}
+
+$('#filter').addEventListener('change', () => load().catch(e => alertBox(e)));
+$('#trades').addEventListener('click', e => {
+  const tr = e.target.closest('tr[data-id]');
+  if (!tr) return;
+  selected = Number(tr.dataset.id);
+  document.querySelectorAll('#trades tr').forEach(x => x.classList.toggle('sel', x === tr));
+  showManage(trades.find(t => t.id === selected));
+});
+
+function showManage(t) {
+  const box = $('#manage');
+  if (!t) { box.hidden = true; return; }
+  box.hidden = false;
+  const open = t.exit_price == null;
+  box.innerHTML = `
+    <div class="blockhead"><h2 id="manage-title">매매 관리</h2><button type="button" class="small" id="close">닫기</button></div>
+    <p><span class="strong">${esc(symName(t.symbol))}</span> <span class="${SIDE_CLASS[t.side]}">${SIDE[t.side]}</span>
+      ${fmtP(t.qty)} · 진입 <span class="num">${fmtP(t.entry_price)}</span> (${fmtTime(t.entry_time)})</p>
+    <dl class="kv">
+      <dt>손절</dt><dd class="num">${fmtP(t.stop)}${t.stop !== t.stop_at_entry ? ` <span class="muted">(진입 때 ${fmtP(t.stop_at_entry)})</span>` : ''}</dd>
+      <dt>익절</dt><dd class="num">${fmtP(t.target)}</dd>
+      <dt>계획서</dt><dd>${t.plan_id ? `<a href="plan.html?id=${t.plan_id}">보기</a>` : '<span class="warn">없음</span>'}</dd>
+      ${t.reason ? `<dt>진입 근거</dt><dd class="wrap">${esc(t.reason)}</dd>` : ''}
+      ${t.emotion ? `<dt>감정</dt><dd>${esc(t.emotion)}</dd>` : ''}
+      ${t.snapshot_url ? `<dt>스냅샷</dt><dd><a href="${esc(t.snapshot_url)}" target="_blank" rel="noopener noreferrer">열기</a></dd>` : ''}
+    </dl>
+    ${t.violations.length ? `<ul style="margin:0;padding-left:18px;line-height:1.6" class="warn">${t.violations.map(v => `<li>${esc(v.message)}</li>`).join('')}</ul>` : '<p>계획을 지킨 매매입니다.</p>'}
+    ${t.stop_changes.length ? `<p class="small muted">손절 변경: ${t.stop_changes.map(c => `${fmtTime(c.changed_at)} ${fmtP(c.old_stop)} → ${fmtP(c.new_stop)}`).join(' · ')}</p>` : ''}
+    <form id="exit" class="stack">
+      <div class="fields">
+        <label>청산 시각<input type="datetime-local" name="exit_time" value="${kstInputValue(t.exit_time || nowTs())}" required></label>
+        <label>청산가<input name="exit_price" class="num" inputmode="decimal" value="${t.exit_price ?? ''}" required></label>
+      </div>
+      <button>${open ? '청산 저장' : '청산 고치기'}</button>
+    </form>
+    ${open ? `<form id="stop" class="stack"><label>손절가 변경<input name="stop" class="num" inputmode="decimal" required></label>
+      <button>손절가 저장</button></form>` : ''}
+    <form id="review" class="stack"><label>복기 메모<textarea name="review" maxlength="2000">${esc(t.review || '')}</textarea></label>
+      <button>복기 저장</button></form>
+    <p class="err" id="manageerr" hidden></p>`;
+  const patch = async body => {
+    try {
+      await api('/api/trades/' + t.id, {method: 'PATCH', body});
+      await load();
+    } catch (e) { $('#manageerr').textContent = e.message; $('#manageerr').hidden = false; }
+  };
+  $('#close').onclick = () => { selected = null; box.hidden = true; load(); };
+  $('#exit').onsubmit = e => { e.preventDefault(); patch({exit_time: kstInputTs(e.target.exit_time.value), exit_price: num(e.target.exit_price.value)}); };
+  if (open) $('#stop').onsubmit = e => { e.preventDefault(); patch({stop: num(e.target.stop.value)}); };
+  $('#review').onsubmit = e => { e.preventDefault(); patch({review: e.target.review.value}); };
+}
+
+// ---- 새 매매 ----
+const form = $('#trade');
+function tradeBody() {
+  const f = form;
+  return {symbol: f.symbol.value.trim(), side: f.side.value, qty: num(f.qty.value), point_value: num(f.point_value.value),
+          entry_time: kstInputTs(f.entry_time.value), entry_price: num(f.entry_price.value),
+          stop: num(f.stop.value), target: num(f.target.value), reason: f.reason.value.trim() || null,
+          emotion: f.emotion.value.trim() || null, snapshot_url: f.snapshot_url.value.trim() || null};
+}
+function symbolRoot(sym) { return symTicker(sym).replace(/\d+!?$/, ''); }
+
+let checkTimer = null;
+form.addEventListener('input', e => {
+  if (e.target.name === 'symbol') {
+    const sym = form.symbol.value.trim();
+    const saved = localStorage.getItem('pv:' + sym);
+    form.point_value.value = saved || POINT_VALUE[symbolRoot(sym)] || 1;
+  }
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(check, 400);
+});
+
+async function check() {
+  const b = tradeBody();
+  const box = $('#check');
+  if (!b.symbol || !b.qty || !b.entry_time || !b.entry_price) { box.innerHTML = ''; return; }
+  try {
+    const r = await api('/api/trades/check', {body: b});
+    const s = r.scenario;
+    box.innerHTML = `<p class="strong">계획 대비 확인 ${r.plan ? `<span class="muted" style="font-weight:400">· ${fmtTime(r.plan.created_at)} 계획서</span>` : ''}</p>
+      ${r.plan ? `<p class="small">계획서 ${TRADE[r.plan.trade]} · ${DIRECTION[r.plan.direction]}${s ? ` · ${SIDE[s.side]} 진입 구간 ${fmtZone(s.entry_low, s.entry_high)}, 손절 ${fmtP(s.stop)}` : ''}</p>` : ''}
+      ${r.violations.length ? `<ul style="margin:0;padding-left:18px;line-height:1.6" class="warn">${r.violations.map(v => `<li>${esc(v.message)}</li>`).join('')}</ul>
+        <p class="warn strong">이대로 저장하면 뇌동 매매로 기록됩니다.</p>` : '<p>계획과 맞습니다.</p>'}`;
+  } catch (e) {
+    box.innerHTML = `<p class="err">${esc(e.message)}</p>`;
+  }
+}
+
+form.onsubmit = async e => {
+  e.preventDefault();
+  const b = tradeBody();
+  try {
+    await api('/api/trades', {body: b});
+    localStorage.setItem('pv:' + b.symbol, b.point_value);
+    form.reset();
+    resetForm();
+    await load();
+  } catch (err) {
+    $('#check').innerHTML = `<p class="err">저장 실패: ${esc(err.message)}</p>`;
+  }
+};
+form.addEventListener('reset', () => setTimeout(resetForm));
+function resetForm() {
+  form.entry_time.value = kstInputValue(nowTs());
+  $('#check').innerHTML = '';
+}
+function alertBox(e) { $('#trades').innerHTML = `<tr><td colspan="9" class="err">${esc(e.message)}</td></tr>`; }
+
+resetForm();
+if (param('symbol')) {
+  form.symbol.value = param('symbol');
+  form.symbol.dispatchEvent(new Event('input', {bubbles: true}));
+}
+loadSymbols().catch(() => {});
+load().catch(alertBox);
+</script>
+</body>
+</html>

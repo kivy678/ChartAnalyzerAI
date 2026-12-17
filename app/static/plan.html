@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>계획서 · ChartAnalyzerAI</title>
+<link rel="stylesheet" href="style.css">
+<script src="common.js"></script>
+<script src="vendor/lightweight-charts.standalone.production.js"></script>
+<script src="chart.js"></script>
+</head>
+<body>
+<main id="main"><p class="muted">불러오는 중</p></main>
+<script>
+startPage();
+const planId = Number(param('id')) || null;
+const RATIONALE = [['trend', '추세'], ['indicators', '보조지표'], ['patterns', '봉패턴'],
+                   ['fibonacci', '피보나치'], ['harmonic', '하모닉'], ['elliott', '엘리엇']];
+const STRENGTH = {weak: '약함', moderate: '보통', strong: '강함'};
+const APPROACH = {trend_follow: '추세추종 적합', counter_trend: '역추세 대응', none: '추세 대응 없음'};
+
+async function showList() {
+  document.title = '계획서 목록 · ChartAnalyzerAI';
+  const plans = await api('/api/plans');
+  $('#main').innerHTML = `
+    <h1>계획서</h1>
+    <section class="block"><div class="scroll"><table>
+      <thead><tr><th scope="col">작성일</th><th scope="col">종목</th><th scope="col">상태</th><th scope="col">판단</th>
+        <th scope="col">방향</th><th scope="col">작성 시각</th><th scope="col"><span class="muted">상세</span></th></tr></thead>
+      <tbody>${plans.map(p => `<tr>
+        <td class="num">${esc(p.date)}</td><td>${esc(symName(p.symbol))}</td>
+        <td class="${p.status === 'failed' ? 'warn' : ''}">${PLAN_STATUS[p.status]}</td>
+        <td>${p.status === 'done' ? TRADE[p.trade] : '—'}</td><td>${p.status === 'done' ? DIRECTION[p.direction] : '—'}</td>
+        <td class="num">${fmtTime(p.created_at)}</td><td><a href="plan.html?id=${p.plan_id}">보기</a></td></tr>`).join('')
+        || '<tr><td colspan="7" class="muted">아직 계획서가 없습니다. <a href="upload.html">CSV 올리기</a></td></tr>'}</tbody>
+    </table></div></section>`;
+}
+
+async function showPlan() {
+  const plan = await api('/api/plans/' + planId);
+  const up = await api('/api/uploads/' + plan.upload_id);
+  const a = up.analysis;
+  const h60 = a && a.timeframes['60'];
+  document.title = `${symName(plan.symbol)} 계획서 · ChartAnalyzerAI`;
+
+  const head = `
+    <a href="plan.html" class="small">← 계획서 목록</a>
+    <div class="titlebar" style="align-items:flex-end">
+      <div class="stack" style="gap:4px">
+        <p class="small muted">${esc(symGroup(plan.symbol))}</p>
+        <h1>${esc(symName(plan.symbol))}</h1>
+        <p class="sub"><span class="num strong" style="color:var(--ink)">${fmtP(h60 && h60.close)}</span>
+          · 1시간봉 ${fmtTime(h60 && h60.last_time)} 종가 · ${fmtTime(plan.created_at)} 작성</p>
+      </div>
+      <div class="btns">
+        <button type="button" id="again">다시 분석</button>
+        <button type="button" id="talk">Claude와 대화</button>
+        <a class="btn" href="journal.html?symbol=${enc(plan.symbol)}">이 계획으로 매매 기록</a>
+      </div>
+    </div>
+    <p class="err" id="error" hidden></p>`;
+
+  if (plan.status !== 'done') {
+    $('#main').innerHTML = head + (plan.status === 'running'
+      ? '<section class="block"><p>Claude가 계획서를 쓰는 중입니다. 보통 수십 초에서 몇 분 걸리고, 끝나면 이 화면이 바로 바뀝니다.</p></section>'
+      : `<section class="block"><p class="strong warn">계획서 작성 실패</p><p class="err">${esc(plan.error || '')}</p>
+         <p class="sub">다시 분석을 누르면 같은 CSV로 다시 씁니다.</p></section>`);
+    bindButtons(plan);
+    return;
+  }
+
+  const s = primaryScenario(plan);
+  const levels = [];
+  (plan.scenarios || []).forEach(sc => {
+    const tag = sc.role === 'primary' ? '' : '대안 ';
+    levels.push([sc.entry_high, `${tag}진입 구간 상단`], [sc.entry_low, `${tag}진입 구간 하단`], [sc.stop, `${tag}손절`],
+                [sc.target1, `${tag}익절 1`], [sc.target2, `${tag}익절 2`]);
+  });
+  if (h60) levels.push([h60.close, '기준 종가']);
+  levels.sort((x, y) => y[0] - x[0]);
+
+  $('#main').innerHTML = head + `
+    <section aria-label="결론" class="stack" style="gap:6px;padding:16px 0;border-top:2px solid var(--ink);border-bottom:1px solid var(--line2)">
+      <p style="font-size:18px"><strong class="strong">${TRADE[plan.trade]}</strong> ·
+        <strong class="strong ${plan.direction === 'up' ? 'up' : plan.direction === 'down' ? 'down' : ''}">${DIRECTION[plan.direction]}</strong>
+        <span class="sub" style="font-size:14px"> · 신뢰도 ${CONFIDENCE[plan.confidence]}</span></p>
+      <p>${esc(plan.trade_reason)}</p>
+    </section>
+    <div class="cols">
+      <div class="wide">
+        <section class="block" aria-labelledby="chart-title"><h2 id="chart-title">차트</h2><div id="chart" class="stack"></div></section>
+        <section class="block" aria-labelledby="sc-title">
+          <h2 id="sc-title">시나리오</h2>
+          <div class="scenarios">${(plan.scenarios || []).map(sc => `
+            <article class="${sc.side === 'short' ? 'short' : 'long'}">
+              <h3><span class="${SIDE_CLASS[sc.side]}">${SIDE[sc.side]}</span> · ${sc.role === 'primary' ? '주 시나리오' : '대안'}</h3>
+              <dl class="kv">
+                ${sc.condition ? `<dt>조건</dt><dd>${esc(sc.condition)}</dd>` : ''}
+                <dt>진입 구간</dt><dd class="num">${fmtZone(sc.entry_low, sc.entry_high)}</dd>
+                <dt>손절</dt><dd class="num">${fmtP(sc.stop)}</dd>
+                <dt>익절 1</dt><dd class="num">${fmtP(sc.target1)} <span class="muted">${sc.rr == null ? '' : `(${sc.rr.toFixed(1)}R)`}</span></dd>
+                <dt>익절 2</dt><dd class="num">${fmtP(sc.target2)}</dd>
+                <dt>무효화</dt><dd>${esc(sc.invalidation)}</dd>
+              </dl>
+            </article>`).join('')}</div>
+        </section>
+        <section class="block" aria-labelledby="trend-title">
+          <h2 id="trend-title">추세추종 판단</h2>
+          <p><strong class="strong">${APPROACH[plan.trend_follow.approach] || ''}</strong> · 추세 강도 ${STRENGTH[plan.trend_follow.strength] || ''}</p>
+          <p class="sub">${esc(plan.trend_follow.reason)}</p>
+        </section>
+        <section class="block" aria-labelledby="basis-title">
+          <h2 id="basis-title">기법별 근거</h2>
+          <table><thead><tr><th scope="col">기법</th><th scope="col">근거</th></tr></thead>
+            <tbody>${RATIONALE.map(([k, n]) => `<tr><td>${n}</td><td class="wrap">${esc(plan.rationale[k] || '—')}</td></tr>`).join('')}</tbody></table>
+          ${(plan.conflicts || []).length ? `<p class="warn">충돌 ${plan.conflicts.length}건</p>
+            <ul style="margin:0;padding-left:18px;line-height:1.6">${plan.conflicts.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : ''}
+        </section>
+      </div>
+      <aside class="side">
+        <section class="block" aria-labelledby="lv-title">
+          <h2 id="lv-title">가격 레벨</h2>
+          <ul class="plain rows">${levels.map(([p, n]) => `<li><span class="num">${fmtP(p)}</span><span class="sub">${n}</span></li>`).join('')}</ul>
+        </section>
+        <section class="block" aria-labelledby="ew-title">
+          <h2 id="ew-title">엘리엇 카운트</h2>
+          <p class="small sub">트레이딩뷰에서 센 파동의 가격을 넣으면 규칙을 검증합니다. 등록한 카운트는 다음 분석부터 Claude에 같이 넘깁니다.</p>
+          <form id="ew" class="stack">
+            <label>주기<select name="tf">${TFS.map(t => `<option value="${t}"${t === '60' ? ' selected' : ''}>${TF_LONG[t]}</option>`).join('')}</select></label>
+            <div class="fields">${['시작', '1파', '2파', '3파', '4파', '5파'].map((n, i) =>
+              `<label>${n}<input class="num" name="p${i}" inputmode="decimal" placeholder="${i < 3 ? '필수' : '선택'}"></label>`).join('')}</div>
+            <button type="submit">규칙 검증</button>
+            <div id="ewresult" aria-live="polite"></div>
+          </form>
+        </section>
+        <section class="block" aria-labelledby="csv-title">
+          <div class="blockhead"><h2 id="csv-title">분석에 쓴 CSV</h2><span class="small muted">${fmtTime(up.created_at)} 올림</span></div>
+          <table><thead><tr><th scope="col">주기</th><th scope="col" class="num">봉 수</th><th scope="col">마지막 봉</th></tr></thead>
+            <tbody>${TFS.map(t => { const f = up.files.find(x => x.timeframe === t); return f ? `<tr><td>${TF_LONG[t]}</td>
+              <td class="num">${f.bar_count}</td><td class="num">${fmtBar(t, f.last_time)}${f.dropped_last ? ' <span class="muted">(진행 중, 뺌)</span>' : ''}</td></tr>` : ''; }).join('')}</tbody></table>
+          <a class="btn" href="upload.html">CSV 다시 올리기</a>
+        </section>
+      </aside>
+    </div>`;
+
+  makeChart($('#chart'), {uploadId: plan.upload_id, symbol: plan.symbol, analysis: a, plan, planId: plan.plan_id});
+  bindButtons(plan);
+  $('#ew').onsubmit = async e => {
+    e.preventDefault();
+    const f = e.target;
+    const prices = [0, 1, 2, 3, 4, 5].map(i => f['p' + i].value.replace(/,/g, '').trim()).filter(v => v !== '').map(Number);
+    const out = $('#ewresult');
+    try {
+      const r = await api('/api/elliott', {body: {upload_id: plan.upload_id, timeframe: f.tf.value, prices}});
+      out.innerHTML = `<p class="${r.valid ? '' : 'warn'} strong">${r.valid ? '규칙 위반 없음' : '규칙 위반'} · ${r.direction === 'up' ? '상승' : '하락'} 카운트</p>
+        ${r.violations.length ? `<ul style="margin:0;padding-left:18px">${r.violations.map(v => `<li>${esc(v)}</li>`).join('')}</ul>` : ''}
+        ${r.next ? `<p class="sub">다음 ${r.next.wave}파 목표: ${Object.entries(r.next.targets).map(([k, p]) => `${esc(k.replace('w1x', '1파×'))} <span class="num">${fmtP(p)}</span>`).join(' · ')}</p>` : ''}`;
+    } catch (err) {
+      out.innerHTML = `<p class="err">${esc(err.message)}</p>`;
+    }
+  };
+}
+
+function bindButtons(plan) {
+  const fail = msg => { $('#error').textContent = msg; $('#error').hidden = false; };
+  $('#again').onclick = async () => {
+    try {
+      const r = await api('/api/analyze', {body: {upload_id: plan.upload_id, note: plan.note}});
+      location.href = 'plan.html?id=' + r.plan_id;
+    } catch (e) { fail('다시 분석 실패: ' + e.message); }
+  };
+  $('#talk').onclick = async () => {
+    try {
+      const c = await api('/api/chats', {body: {symbol: plan.symbol, plan_id: plan.plan_id, title: chatTitle(plan.symbol)}});
+      location.href = 'chat.html?id=' + c.chat_id;
+    } catch (e) { fail('대화 시작 실패: ' + e.message); }
+  };
+}
+
+(planId ? showPlan() : showList()).catch(e => { $('#main').innerHTML = `<p class="err">${esc(e.message)}</p>`; });
+onEvents(events => {
+  if (planId && events.some(e => e.type === 'plan' && e.data.plan_id === planId && e.data.status !== 'running')) location.reload();
+  if (!planId && events.some(e => e.type === 'plan')) showList().catch(() => {});
+});
+</script>
+</body>
+</html>
